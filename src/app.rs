@@ -5,20 +5,27 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use gpui::{
-    AnyWindowHandle, App, AppContext, Bounds, Context, Entity, Global, Pixels, Point,
-    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowKind, WindowOptions, point, px, size,
+    AnyWindowHandle, AppContext, Bounds, Context, Entity, Global, Pixels, Point, TitlebarOptions,
+    WeakEntity, Window, WindowBounds, WindowKind, WindowOptions, point, px, size,
 };
 use gpui::TaskExt as _;
 use uuid::Uuid;
 
 use crate::api::client::{ConnectionReport, normalize_api_url, task_web_url};
 use crate::api::tasks::{Project, Task};
+use crate::domain::absence::{idle_origin_ms, is_idle};
 use crate::domain::session::{parse_local_end_time, segment_title};
-use crate::domain::timer::{Action, ClockNotice, Step, SyncState, TaskRef, Timer, TimerEffect};
+use crate::domain::timer::{
+    Action, AwayReason, ClockNotice, ReviewDecision, Step, SyncState, TaskRef, Timer, TimerEffect,
+};
 use crate::platform::{self, CredentialStore};
+use crate::platform::windows::idle::{IdleSample, sample_idle};
+use crate::platform::windows::session::{SessionEvent, SessionMonitor};
 use crate::secret::SecretString;
-use crate::storage::config::{AppConfig, SearchScope, credential_ref, default_config_path, default_data_dir};
-use crate::storage::journal::{Journal, SegmentRecord};
+use crate::storage::config::{
+    AppConfig, IdlePrefs, WidgetMode, default_config_path, default_data_dir,
+};
+use crate::storage::journal::{Journal, ReviewRecord, SegmentRecord};
 use crate::sync::worker::{
     CheckPurpose, CloseDecision, InstanceConnection, OpenRecord, WorkerCommand, WorkerEvent,
     WorkerHandle, spawn_worker,
@@ -26,18 +33,43 @@ use crate::sync::worker::{
 use crate::ui::bar::BarView;
 use crate::ui::dialog::DialogView;
 use crate::ui::icons;
+use crate::ui::idle_review::ReviewView;
 use crate::ui::menu::{MenuAction, MenuView};
 use crate::ui::picker::PickerView;
 use crate::ui::settings::{SettingsDraft, SettingsView};
 use crate::ui::text_input::TextInput;
+use crate::ui::tooltip::{TooltipView, tooltip_size};
 
 /// Dimensions are multiples of 4 logical pixels so that common Windows DPI
 /// scale factors (100/125/150/175/200%) produce whole-pixel window sizes.
-pub const BAR_WIDTH: f32 = 412.0;
+/// Mini is 410 wide per the v0.2 design (the 2 px difference from a multiple
+/// of 4 is accepted; Windows rounds the physical size).
+pub const BAR_WIDTH: f32 = 410.0;
 pub const BAR_HEIGHT: f32 = 56.0;
-pub const PICKER_WIDTH: f32 = 412.0;
+pub const COMPACT_WIDTH: f32 = 148.0;
+pub const COMPACT_HEIGHT: f32 = 40.0;
+pub const PICKER_WIDTH: f32 = 410.0;
 pub const SETTINGS_WIDTH: f32 = 440.0;
-pub const SETTINGS_HEIGHT: f32 = 600.0;
+pub const SETTINGS_HEIGHT: f32 = 620.0;
+pub const REVIEW_WIDTH: f32 = 410.0;
+
+pub fn bar_size(mode: WidgetMode) -> (f32, f32) {
+    match mode {
+        WidgetMode::Mini => (BAR_WIDTH, BAR_HEIGHT),
+        WidgetMode::Compact => (COMPACT_WIDTH, COMPACT_HEIGHT),
+    }
+}
+
+/// Schedule a Win32 window operation after the current GPUI input/update
+/// finishes. Calling SetWindowPos synchronously inside an input handler or
+/// bounds observer makes Windows dispatch WM_MOVE/WM_SIZE re-entrantly, which
+/// fails GPUI's mutable App borrow with "RefCell already borrowed".
+pub fn schedule_window_op(
+    executor: &gpui::ForegroundExecutor,
+    op: impl FnOnce() + 'static,
+) {
+    executor.spawn(async move { op(); }).detach();
+}
 
 /// Global handle to the shared application state so views and widgets can
 /// reach the controller without threading it through every callback.
@@ -215,6 +247,26 @@ pub enum KeepChoice {
     Remote(Uuid),
 }
 
+/// A user action that was requested while an absence decision is pending.
+/// The review card reopens with this intent; it is executed only after the
+/// user resolves the interval.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingIntent {
+    Play,
+    Stop,
+    SwitchTask(i64),
+}
+
+impl PendingIntent {
+    pub fn label(&self) -> &'static str {
+        match self {
+            PendingIntent::Play => "处理后继续计时",
+            PendingIntent::Stop => "处理后停止本轮",
+            PendingIntent::SwitchTask(_) => "处理后切换任务",
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Windows {
     pub bar: Option<AnyWindowHandle>,
@@ -222,9 +274,16 @@ pub struct Windows {
     pub menu: Option<AnyWindowHandle>,
     pub settings: Option<AnyWindowHandle>,
     pub dialog: Option<AnyWindowHandle>,
+    pub review: Option<AnyWindowHandle>,
+    pub tooltip: Option<AnyWindowHandle>,
+    pub tooltip_hwnd: Option<isize>,
     /// Raw HWND of the bar window, stored at creation time because a window
     /// cannot be re-entered to read its HWND while its own event is dispatched.
     pub bar_hwnd: Option<isize>,
+    pub menu_hwnd: Option<isize>,
+    pub review_hwnd: Option<isize>,
+    pub menu_local_point: Option<(f32, f32)>,
+    pub menu_size: Option<(f32, f32)>,
 }
 
 pub struct AppEnv {
@@ -274,6 +333,28 @@ pub struct AppState {
     pub latest_active_check: Option<u64>,
     pub startup_complete: bool,
     pub active_instance_loaded: bool,
+
+    // ----- v0.2: resident bar mode and idle review ------------------------
+    pub widget_mode: WidgetMode,
+    pub bar_bounds: Option<(f32, f32, f32, f32)>,
+    pub review_open: bool,
+    pub review_auto_shown: bool,
+    pub review_continue_after: bool,
+    pub review_decision_version: u32,
+    pub review_seen_active: bool,
+    pub review_initial_fg: Option<Option<isize>>,
+    pub pending_intent: Option<PendingIntent>,
+    pub pending_continue: Option<i64>,
+    pub continue_prompt_pending: bool,
+    pub picker_hwnd: Option<isize>,
+    pub tooltip_view: Option<Entity<TooltipView>>,
+    pub tooltip_show_generation: u64,
+    pub manual_review: bool,
+    pub session_locked: bool,
+    pub session_suspended: bool,
+    pub session_monitor: Option<SessionMonitor>,
+    pub idle_sample: Option<IdleSample>,
+    pub idle_task_running: bool,
 }
 
 fn journal_path(data_dir: &Path, instance_id: &str) -> PathBuf {
@@ -356,6 +437,33 @@ impl AppState {
             }
         }
 
+        let widget_mode = config.window.mode;
+        let mut review_decision_version = 0u32;
+        let mut manual_review = false;
+        let mut continue_prompt_pending = false;
+        if let Some(info) = timer.review() {
+            if let Some(j) = journal.as_ref() {
+                if let Ok(Some(rec)) = j
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .load_review(info.segment)
+                {
+                    review_decision_version = rec.decision_version;
+                }
+            }
+            // A restart while still Away cannot confirm the return time.
+            manual_review = info.returned_at_ms.is_none();
+        }
+        if let Some(j) = journal.as_ref() {
+            if let Ok(Some(rec)) = j
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .load_unsettled_review()
+            {
+                continue_prompt_pending = rec.continue_after;
+            }
+        }
+
         let configured = active_instance.is_some() && token.is_some();
         let worker = journal.as_ref().map(|j| spawn_worker(j.clone()));
         if let Some(w) = &worker {
@@ -406,6 +514,26 @@ impl AppState {
             latest_active_check: None,
             startup_complete: false,
             active_instance_loaded: false,
+            widget_mode,
+            bar_bounds: None,
+            review_open: false,
+            review_auto_shown: false,
+            review_continue_after: false,
+            review_decision_version,
+            review_seen_active: false,
+            review_initial_fg: None,
+            pending_intent: None,
+            pending_continue: None,
+            continue_prompt_pending,
+            picker_hwnd: None,
+            tooltip_view: None,
+            tooltip_show_generation: 0,
+            manual_review,
+            session_locked: false,
+            session_suspended: false,
+            session_monitor: None,
+            idle_sample: None,
+            idle_task_running: false,
         }
     }
 
@@ -427,6 +555,8 @@ impl AppState {
 
     pub fn start(&mut self, cx: &mut Context<AppState>) {
         self.open_bar(cx);
+        self.start_session_monitor(cx);
+        self.start_idle_sampler(cx);
         if self.configured {
             self.activate_runtime(cx);
             self.startup_complete = true;
@@ -434,6 +564,94 @@ impl AppState {
         } else {
             self.startup_complete = true;
             self.open_settings(cx);
+        }
+        self.recover_pending_review(cx);
+    }
+
+    fn start_session_monitor(&mut self, cx: &mut Context<AppState>) {
+        if self.session_monitor.is_some() {
+            return;
+        }
+        let (tx, rx) = async_channel::unbounded::<SessionEvent>();
+        let Some(monitor) = SessionMonitor::start(tx) else {
+            log::warn!("session monitor unavailable");
+            return;
+        };
+        self.session_monitor = Some(monitor);
+        cx.spawn(async move |this, cx| {
+            while let Ok(event) = rx.recv().await {
+                let alive = this
+                    .update(cx, |state, cx| state.on_session_event(event, cx))
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn start_idle_sampler(&mut self, cx: &mut Context<AppState>) {
+        if self.idle_task_running {
+            return;
+        }
+        self.idle_task_running = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                let delay = this
+                    .update(cx, |state, _| state.idle_sample_delay())
+                    .unwrap_or(std::time::Duration::from_secs(10));
+                cx.background_executor().timer(delay).await;
+                let alive = this
+                    .update(cx, |state, cx| {
+                        state.sample_idle(cx);
+                        state.poll_review_foreground(cx);
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn idle_sample_delay(&self) -> std::time::Duration {
+        if self.review_open {
+            std::time::Duration::from_millis(400)
+        } else if self.timer.is_away() {
+            std::time::Duration::from_secs(2)
+        } else {
+            std::time::Duration::from_secs(10)
+        }
+    }
+
+    /// On restart, first restore the local draft, then reconcile the remote
+    /// state. A still-Away interval tries the current last-input time; if it
+    /// cannot confirm a return, the user must verify the range manually.
+    fn recover_pending_review(&mut self, cx: &mut Context<AppState>) {
+        if self.manual_review && self.timer.is_away() {
+            let sample = sample_idle();
+            if let Some(last_input) = sample.last_input_ms() {
+                if let Some(info) = self.timer.review() {
+                    if last_input > info.away_start_ms {
+                        self.manual_review = false;
+                        self.enter_review(last_input, cx);
+                        return;
+                    }
+                }
+            }
+            self.show_message(
+                "需要核对离开时间",
+                "上次退出时仍处于离开状态，无法确认返回时间。请点击常驻条时钟，核对时间范围后再提交。",
+                "知道了",
+                MessageAction::Close,
+                cx,
+            );
+            return;
+        }
+        if self.timer.is_review() {
+            self.show_review_card(true, cx);
         }
     }
 
@@ -474,6 +692,7 @@ impl AppState {
     // -----------------------------------------------------------------
 
     fn initial_bar_position(&self) -> (f32, f32) {
+        let (width, _height) = bar_size(self.widget_mode);
         if self.config.window.remember_position {
             if let (Some(x), Some(y)) = (self.config.window.x, self.config.window.y) {
                 return (x, y);
@@ -483,7 +702,7 @@ impl AppState {
             let scale = work.scale.max(0.5);
             let right = work.right as f32 / scale;
             let top = work.top as f32 / scale;
-            let x = (right - BAR_WIDTH - 24.0).max(work.left as f32 / scale);
+            let x = (right - width - 24.0).max(work.left as f32 / scale);
             return (x, top + 24.0);
         }
         (120.0, 120.0)
@@ -494,7 +713,9 @@ impl AppState {
             return;
         }
         let (x, y) = self.initial_bar_position();
-        let bounds = Bounds::new(point(px(x), px(y)), size(px(BAR_WIDTH), px(BAR_HEIGHT)));
+        let (width, height) = bar_size(self.widget_mode);
+        self.bar_bounds = Some((x, y, width, height));
+        let bounds = Bounds::new(point(px(x), px(y)), size(px(width), px(height)));
         let state = self.me.upgrade().expect("app state alive");
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -521,10 +742,10 @@ impl AppState {
             });
             window.set_window_title("Focus Widget");
             if let Some(hwnd) = platform::hwnd_of(window) {
-                platform::set_topmost(hwnd, topmost);
-                platform::apply_rounded_corners(hwnd);
-                platform::hide_window_border(hwnd);
-                platform::clamp_window_to_work_area(hwnd);
+                schedule_window_op(cx.foreground_executor(), move || {
+                    platform::set_topmost(hwnd, topmost);
+                    platform::clamp_window_to_work_area(hwnd);
+                });
             }
             cx.new(|cx| BarView::new(state.clone(), window, cx))
         })
@@ -533,11 +754,20 @@ impl AppState {
 
     pub fn apply_topmost(&mut self, cx: &mut Context<AppState>) {
         let topmost = self.config.window.always_on_top;
-        for handle in [self.windows.bar, self.windows.settings].into_iter().flatten() {
+        let mut hwnds = Vec::new();
+        for handle in [self.windows.bar, self.windows.settings, self.windows.review]
+            .into_iter()
+            .flatten()
+        {
             let _ = handle.update(cx, |_, window, _| {
                 if let Some(hwnd) = platform::hwnd_of(window) {
-                    platform::set_topmost(hwnd, topmost);
+                    hwnds.push(hwnd);
                 }
+            });
+        }
+        for hwnd in hwnds {
+            schedule_window_op(cx.foreground_executor(), move || {
+                platform::set_topmost(hwnd, topmost);
             });
         }
     }
@@ -560,27 +790,36 @@ impl AppState {
 
     /// Called by the bar's bounds observer whenever the window moves/resizes.
     pub fn on_bar_bounds_changed(&mut self, bounds: &Bounds<Pixels>, cx: &mut Context<AppState>) {
-        // Clamp back into the monitor work area first (Win32, no activation).
-        let mut clamped = false;
-        if let Some(handle) = self.windows.bar {
-            let _ = handle.update(cx, |_, window, _| {
-                if let Some(hwnd) = platform::hwnd_of(window) {
-                    clamped = platform::clamp_window_to_work_area(hwnd);
+        // Moving the bar (native drag) must never leave a hover tooltip open;
+        // cancel any delayed show and hide the bubble as soon as bounds move.
+        self.hide_tooltip(cx);
+        // Clamp back into the monitor work area, but never call SetWindowPos
+        // synchronously: we are inside GPUI's bounds update, and a re-entrant
+        // WM_MOVE/WM_SIZE would fail the mutable App borrow.
+        if let Some(hwnd) = self.windows.bar_hwnd {
+            if let (Some((left, top, right, bottom)), Some(work)) = (
+                platform::window_physical_rect(hwnd),
+                platform::work_area_for_hwnd(hwnd),
+            ) {
+                if left < work.left || top < work.top || right > work.right || bottom > work.bottom
+                {
+                    schedule_window_op(cx.foreground_executor(), move || {
+                        platform::clamp_window_to_work_area(hwnd);
+                    });
                 }
-            });
-        }
-        if clamped {
-            return;
-        }
-        if !self.config.window.remember_position {
-            return;
+            }
         }
         let x = f32::from(bounds.origin.x);
         let y = f32::from(bounds.origin.y);
         let w = f32::from(bounds.size.width);
         let h = f32::from(bounds.size.height);
+        self.bar_bounds = Some((x, y, w, h));
+        if !self.config.window.remember_position {
+            return;
+        }
         let prefs = &mut self.config.window;
-        if prefs.x == Some(x) && prefs.y == Some(y) && prefs.width == Some(w) && prefs.height == Some(h) {
+        if prefs.x == Some(x) && prefs.y == Some(y) && prefs.width == Some(w) && prefs.height == Some(h)
+        {
             return;
         }
         prefs.x = Some(x);
@@ -588,6 +827,146 @@ impl AppState {
         prefs.width = Some(w);
         prefs.height = Some(h);
         self.save_config_quietly();
+    }
+
+    /// Switch Mini/Compact. This only changes the layout: no timer command is
+    /// dispatched and nothing is written to Vikunja. The new position keeps
+    /// the distance to the nearest horizontal and vertical screen edges.
+    pub fn toggle_widget_mode(&mut self, cx: &mut Context<AppState>) {
+        let Some(hwnd) = self.windows.bar_hwnd else {
+            return;
+        };
+        let Some((bx, by, bw, bh)) = self.bar_bounds else {
+            return;
+        };
+        let Some(work) = platform::work_area_for_hwnd(hwnd) else {
+            return;
+        };
+        let scale = work.scale.max(0.5);
+        let new_mode = match self.widget_mode {
+            WidgetMode::Mini => WidgetMode::Compact,
+            WidgetMode::Compact => WidgetMode::Mini,
+        };
+        let (new_w, new_h) = bar_size(new_mode);
+        let wl = work.left as f32 / scale;
+        let wt = work.top as f32 / scale;
+        let wr = work.right as f32 / scale;
+        let wb = work.bottom as f32 / scale;
+        let dist_left = bx - wl;
+        let dist_right = wr - (bx + bw);
+        let dist_top = by - wt;
+        let dist_bottom = wb - (by + bh);
+        let mut new_x = if dist_left <= dist_right {
+            bx
+        } else {
+            bx + bw - new_w
+        };
+        let mut new_y = if dist_top <= dist_bottom {
+            by
+        } else {
+            by + bh - new_h
+        };
+        new_x = new_x.clamp(wl, (wr - new_w).max(wl));
+        new_y = new_y.clamp(wt, (wb - new_h).max(wt));
+        schedule_window_op(cx.foreground_executor(), move || {
+            platform::move_resize_window_logical(hwnd, new_x, new_y, new_w, new_h, scale);
+        });
+        self.widget_mode = new_mode;
+        self.bar_bounds = Some((new_x, new_y, new_w, new_h));
+        self.config.window.mode = new_mode;
+        self.config.window.x = Some(new_x);
+        self.config.window.y = Some(new_y);
+        self.config.window.width = Some(new_w);
+        self.config.window.height = Some(new_h);
+        self.save_config_quietly();
+        self.hide_tooltip(cx);
+        self.reposition_popups(cx);
+        cx.notify();
+    }
+
+    /// Reposition popups that are anchored to the bar after a mode switch.
+    fn reposition_popups(&mut self, cx: &mut Context<AppState>) {
+        if self.picker_open {
+            let height = crate::ui::picker::estimate_height(self, "");
+            if let (Some(picker_hwnd), Some(bar_hwnd)) =
+                (self.picker_hwnd, self.windows.bar_hwnd)
+            {
+                schedule_window_op(cx.foreground_executor(), move || {
+                    if let Some(place) =
+                        platform::place_popup_vertical(bar_hwnd, PICKER_WIDTH, height, 6.0)
+                    {
+                        platform::move_resize_window_logical(
+                            picker_hwnd,
+                            place.x,
+                            place.y,
+                            PICKER_WIDTH,
+                            height,
+                            place.scale,
+                        );
+                    }
+                });
+            }
+            cx.notify();
+        }
+        if let (Some(menu_hwnd), Some(bar_hwnd)) =
+            (self.windows.menu_hwnd, self.windows.bar_hwnd)
+        {
+            if let (Some((lx, ly)), Some((width, height))) =
+                (self.windows.menu_local_point, self.windows.menu_size)
+            {
+                schedule_window_op(cx.foreground_executor(), move || {
+                    if let Some(place) =
+                        platform::place_popup_at_local_point(bar_hwnd, lx, ly, width, height)
+                    {
+                        platform::move_resize_window_logical(
+                            menu_hwnd,
+                            place.x,
+                            place.y,
+                            width,
+                            height,
+                            place.scale,
+                        );
+                    }
+                });
+            }
+        }
+        if self.review_open {
+            self.reposition_review(cx);
+        }
+    }
+
+    fn reposition_review(&mut self, cx: &mut Context<AppState>) {
+        let Some(hwnd) = self.windows.review_hwnd else {
+            return;
+        };
+        let Some(bar_hwnd) = self.windows.bar_hwnd else {
+            return;
+        };
+        let height = self.review_height();
+        schedule_window_op(cx.foreground_executor(), move || {
+            if let Some(place) = platform::place_review_card(bar_hwnd, REVIEW_WIDTH, height, 8.0) {
+                platform::move_resize_window_logical(
+                    hwnd,
+                    place.x,
+                    place.y,
+                    REVIEW_WIDTH,
+                    height,
+                    place.scale,
+                );
+            }
+        });
+        cx.notify();
+    }
+
+    pub fn review_height(&self) -> f32 {
+        let mut height = 284.0;
+        if self.manual_review {
+            height += 58.0;
+        }
+        if self.pending_intent.is_some() {
+            height += 58.0;
+        }
+        height
     }
 
     pub fn save_config_quietly(&mut self) {
@@ -655,7 +1034,7 @@ impl AppState {
         if self.picker_open || self.windows.picker.is_some() {
             return;
         }
-        let Some(bar_handle) = self.windows.bar else { return };
+        let Some(_bar_handle) = self.windows.bar else { return };
         let bar_hwnd = self.windows.bar_hwnd;
         let height = crate::ui::picker::estimate_height(self, "");
         let placement = bar_hwnd.and_then(|hwnd| {
@@ -679,11 +1058,11 @@ impl AppState {
         };
         cx.open_window(options, move |window, cx| {
             let handle = window.window_handle();
-            state.update(cx, |s, _| s.windows.picker = Some(handle));
-            if let Some(hwnd) = platform::hwnd_of(window) {
-                platform::apply_rounded_corners(hwnd);
-                platform::hide_window_border(hwnd);
-            }
+            let hwnd = platform::hwnd_of(window);
+            state.update(cx, |s, _| {
+                s.windows.picker = Some(handle);
+                s.picker_hwnd = hwnd;
+            });
             window.activate_window();
             cx.new(|cx| PickerView::new(state.clone(), window, cx))
         })
@@ -695,6 +1074,7 @@ impl AppState {
     pub fn close_picker(&mut self, cx: &mut Context<AppState>) {
         let was_open = self.picker_open;
         self.picker_open = false;
+        self.picker_hwnd = None;
         if let Some(handle) = self.windows.picker.take() {
             cx.defer(move |cx| {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
@@ -737,13 +1117,10 @@ impl AppState {
             size(px(SETTINGS_WIDTH), px(SETTINGS_HEIGHT)),
         );
         let state = self.me.upgrade().expect("app state alive");
+        // The settings page keeps the system title bar.
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some("设置 - Focus Widget".into()),
-                appears_transparent: true,
-                ..Default::default()
-            }),
+            titlebar: None,
             focus: true,
             show: true,
             kind: WindowKind::Normal,
@@ -758,10 +1135,10 @@ impl AppState {
             state.update(cx, |s, _| s.windows.settings = Some(handle));
             window.set_window_title("设置 - Focus Widget");
             if let Some(hwnd) = platform::hwnd_of(window) {
-                platform::set_topmost(hwnd, topmost);
-                platform::apply_rounded_corners(hwnd);
-                platform::hide_window_border(hwnd);
-                platform::clamp_window_to_work_area(hwnd);
+                schedule_window_op(cx.foreground_executor(), move || {
+                    platform::set_topmost(hwnd, topmost);
+                    platform::clamp_window_to_work_area(hwnd);
+                });
             }
             window.activate_window();
             cx.new(|cx| SettingsView::new(state.clone(), window, cx))
@@ -788,16 +1165,63 @@ impl AppState {
             platform::place_popup_at_local_point(hwnd, local_x, local_y, width, height)
         });
         let (x, y) = placement.map(|p| (p.x, p.y)).unwrap_or((local_x, local_y));
+        self.windows.menu_local_point = Some((local_x, local_y));
         self.open_menu_window(items, Some(bar_handle), x, y, width, height, cx);
     }
 
-    fn build_bar_menu_items(&mut self, cx: &mut Context<AppState>) -> Vec<MenuAction> {
+    fn build_bar_menu_items(&mut self, _cx: &mut Context<AppState>) -> Vec<MenuAction> {
         let state = self.me.upgrade().expect("app state alive");
         let topmost = self.config.window.always_on_top;
         let has_parent = self.timer.parent().is_some();
         let configured = self.configured;
+        let pending_review = self.timer.is_away_or_review();
         let mut items: Vec<MenuAction> = Vec::new();
 
+        if pending_review {
+            let s = state.clone();
+            items.push(MenuAction {
+                label: "处理空闲时间…".into(),
+                shortcut: None,
+                icon: Some(icons::CLOCK),
+                checked: false,
+                disabled: false,
+                danger: false,
+                separator_before: false,
+                on_click: Box::new(move |_window, cx| {
+                    let _ = s.update(cx, |app, cx| app.show_review_card(false, cx));
+                }),
+            });
+        }
+        {
+            let s = state.clone();
+            items.push(MenuAction {
+                label: "选择任务…".into(),
+                shortcut: Some("Ctrl + K".into()),
+                icon: Some(icons::SEARCH),
+                checked: false,
+                disabled: !configured,
+                danger: false,
+                separator_before: false,
+                on_click: Box::new(move |_window, cx| {
+                    let _ = s.update(cx, |app, cx| app.open_picker(cx));
+                }),
+            });
+        }
+        {
+            let s = state.clone();
+            items.push(MenuAction {
+                label: "结束本轮计时".into(),
+                shortcut: None,
+                icon: Some(icons::STOP),
+                checked: false,
+                disabled: self.timer.is_idle(),
+                danger: false,
+                separator_before: false,
+                on_click: Box::new(move |_window, cx| {
+                    let _ = s.update(cx, |app, cx| app.stop(cx));
+                }),
+            });
+        }
         {
             let s = state.clone();
             items.push(MenuAction {
@@ -947,6 +1371,9 @@ impl AppState {
                 let _ = old.update(cx, |_, window, _| window.remove_window());
             });
         }
+        self.windows.menu_hwnd = None;
+        self.windows.menu_local_point = None;
+        self.windows.menu_size = Some((width, height));
         let bounds = Bounds::new(point(px(x), px(y)), size(px(width), px(height)));
         let state = self.me.upgrade().expect("app state alive");
         self.menu_open_for = owner;
@@ -963,11 +1390,11 @@ impl AppState {
         };
         cx.open_window(options, move |window, cx| {
             let handle = window.window_handle();
-            state.update(cx, |s, _| s.windows.menu = Some(handle));
-            if let Some(hwnd) = platform::hwnd_of(window) {
-                platform::apply_rounded_corners(hwnd);
-                platform::hide_window_border(hwnd);
-            }
+            let hwnd = platform::hwnd_of(window);
+            state.update(cx, |s, _| {
+                s.windows.menu = Some(handle);
+                s.windows.menu_hwnd = hwnd;
+            });
             window.activate_window();
             cx.new(|cx| MenuView::new(state.clone(), items, window, cx))
         })
@@ -976,6 +1403,9 @@ impl AppState {
 
     pub fn on_menu_closed(&mut self, owner: Option<AnyWindowHandle>, cx: &mut Context<AppState>) {
         self.windows.menu = None;
+        self.windows.menu_hwnd = None;
+        self.windows.menu_local_point = None;
+        self.windows.menu_size = None;
         self.menu_open_for = None;
         // Return focus to the picker or settings window that owned the menu.
         if let Some(owner) = owner {
@@ -995,6 +1425,120 @@ impl AppState {
             });
         }
         self.menu_open_for = None;
+    }
+
+    // -----------------------------------------------------------------
+    // Hover tooltip bubble
+    // -----------------------------------------------------------------
+
+    /// Schedule the bar hover tooltip after a short delay. If the pointer
+    /// leaves before the delay elapses, the generation check cancels it.
+    pub fn schedule_bar_tooltip(
+        &mut self,
+        lines: Vec<(String, u32)>,
+        local_x: f32,
+        local_y: f32,
+        cx: &mut Context<AppState>,
+    ) {
+        self.tooltip_show_generation = self.tooltip_show_generation.wrapping_add(1);
+        let generation = self.tooltip_show_generation;
+        if lines.is_empty() {
+            self.hide_tooltip(cx);
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(300))
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if state.tooltip_show_generation == generation {
+                    state.show_bar_tooltip_now(lines, local_x, local_y, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Tooltip windows are reused instead of created/destroyed on every
+    /// hover, avoiding GPUI "handling hover status change: window not found"
+    /// errors from callbacks queued against destroyed popup windows.
+    fn show_bar_tooltip_now(
+        &mut self,
+        lines: Vec<(String, u32)>,
+        local_x: f32,
+        local_y: f32,
+        cx: &mut Context<AppState>,
+    ) {
+        let Some(bar_hwnd) = self.windows.bar_hwnd else {
+            return;
+        };
+        let (width, height) = tooltip_size(&lines);
+        let placement = platform::place_popup_at_local_point(
+            bar_hwnd,
+            local_x + 12.0,
+            local_y + 16.0,
+            width,
+            height,
+        );
+        let (x, y, scale) = placement
+            .map(|p| (p.x, p.y, p.scale))
+            .unwrap_or((local_x + 12.0, local_y + 16.0, 1.0));
+        let topmost = self.config.window.always_on_top;
+
+        if self.windows.tooltip.is_some() && self.tooltip_view.is_some() {
+            if let Some(view) = self.tooltip_view.clone() {
+                let lines = lines.clone();
+                let _ = view.update(cx, |view, cx| view.set_lines(lines, cx));
+            }
+            if let Some(hwnd) = self.windows.tooltip_hwnd {
+                schedule_window_op(cx.foreground_executor(), move || {
+                    platform::move_resize_window_logical(hwnd, x, y, width, height, scale);
+                    platform::set_topmost(hwnd, topmost);
+                    platform::show_window_no_activate(hwnd, true);
+                });
+            }
+            return;
+        }
+
+        let bounds = Bounds::new(point(px(x), px(y)), size(px(width), px(height)));
+        let state = self.me.upgrade().expect("app state alive");
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: None,
+            focus: false,
+            show: true,
+            kind: WindowKind::PopUp,
+            is_resizable: false,
+            is_minimizable: false,
+            is_movable: false,
+            ..Default::default()
+        };
+        cx.open_window(options, move |window, cx| {
+            let handle = window.window_handle();
+            let hwnd = platform::hwnd_of(window);
+            let view = cx.new(|_| TooltipView::new(lines));
+            state.update(cx, |s, _| {
+                s.windows.tooltip = Some(handle);
+                s.windows.tooltip_hwnd = hwnd;
+                s.tooltip_view = Some(view.clone());
+            });
+            if let Some(hwnd) = hwnd {
+                schedule_window_op(cx.foreground_executor(), move || {
+                    platform::set_topmost(hwnd, topmost);
+                });
+            }
+            view
+        })
+        .detach_and_log_err(cx);
+    }
+
+    pub fn hide_tooltip(&mut self, cx: &mut Context<AppState>) {
+        self.tooltip_show_generation = self.tooltip_show_generation.wrapping_add(1);
+        if let Some(hwnd) = self.windows.tooltip_hwnd {
+            schedule_window_op(cx.foreground_executor(), move || {
+                platform::show_window_no_activate(hwnd, false);
+            });
+        }
     }
 
     // -----------------------------------------------------------------
@@ -1039,10 +1583,6 @@ impl AppState {
         cx.open_window(options, move |window, cx| {
             let handle = window.window_handle();
             state.update(cx, |s, _| s.windows.dialog = Some(handle));
-            if let Some(hwnd) = platform::hwnd_of(window) {
-                platform::apply_rounded_corners(hwnd);
-                platform::hide_window_border(hwnd);
-            }
             window.activate_window();
             cx.new(|cx| DialogView::new(state.clone(), window, cx))
         })
@@ -1064,6 +1604,403 @@ impl AppState {
         self.windows.dialog = None;
         if !self.dialog_visible() {
             self.exit_dialog_open = false;
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Idle review card
+    // -----------------------------------------------------------------
+
+    pub fn show_review_card(&mut self, auto: bool, cx: &mut Context<AppState>) {
+        if self.timer.review().is_none() {
+            return;
+        }
+        if let Some(handle) = self.windows.review {
+            if handle.update(cx, |_, _, _| ()).is_ok() {
+                if !auto {
+                    let _ = handle.update(cx, |_, window, _| window.activate_window());
+                    self.reposition_review(cx);
+                }
+                return;
+            }
+            self.windows.review = None;
+            self.windows.review_hwnd = None;
+        }
+        if auto && self.review_auto_shown {
+            return;
+        }
+        let height = self.review_height();
+        let bar_hwnd = self.windows.bar_hwnd;
+        let placement = bar_hwnd
+            .and_then(|hwnd| platform::place_review_card(hwnd, REVIEW_WIDTH, height, 8.0));
+        let (x, y) = placement.map(|p| (p.x, p.y)).unwrap_or((120.0, 120.0));
+        let bounds = Bounds::new(point(px(x), px(y)), size(px(REVIEW_WIDTH), px(height)));
+        let state = self.me.upgrade().expect("app state alive");
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: None,
+            focus: !auto,
+            show: true,
+            kind: WindowKind::PopUp,
+            is_resizable: false,
+            is_minimizable: false,
+            is_movable: false,
+            ..Default::default()
+        };
+        let topmost = self.config.window.always_on_top;
+        cx.open_window(options, move |window, cx| {
+            let handle = window.window_handle();
+            let hwnd = platform::hwnd_of(window);
+            state.update(cx, |s, _| {
+                s.windows.review = Some(handle);
+                s.windows.review_hwnd = hwnd;
+                s.review_open = true;
+                s.review_initial_fg = Some(platform::foreground_window());
+            });
+            if let Some(hwnd) = hwnd {
+                schedule_window_op(cx.foreground_executor(), move || {
+                    platform::set_topmost(hwnd, topmost);
+                });
+            }
+            if !auto {
+                window.activate_window();
+            }
+            cx.new(|cx| ReviewView::new(state.clone(), window, cx))
+        })
+        .detach_and_log_err(cx);
+        if auto {
+            self.review_auto_shown = true;
+        }
+        self.review_open = true;
+        cx.notify();
+    }
+
+    pub fn close_review_card(&mut self, cx: &mut Context<AppState>) {
+        self.pending_intent = None;
+        self.review_open = false;
+        self.review_seen_active = false;
+        if let Some(handle) = self.windows.review.take() {
+            self.windows.review_hwnd = None;
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn on_review_window_closed(&mut self) {
+        self.windows.review = None;
+        self.windows.review_hwnd = None;
+        self.review_open = false;
+        self.pending_intent = None;
+    }
+
+    fn save_review_draft(&self) {
+        let Some(info) = self.timer.review() else {
+            return;
+        };
+        let Some(parent) = self.timer.parent().cloned() else {
+            return;
+        };
+        let Some(journal) = &self.journal else {
+            return;
+        };
+        let owner_id = self
+            .active_instance()
+            .map(|i| i.owner_id.clone())
+            .unwrap_or_default();
+        let rec = ReviewRecord {
+            segment_id: info.segment,
+            parent,
+            owner_id,
+            started_at_ms: self
+                .timer
+                .active()
+                .map(|a| a.started_wall_ms)
+                .unwrap_or(info.away_start_ms),
+            away_start_ms: info.away_start_ms,
+            returned_at_ms: info.returned_at_ms,
+            frozen_ms: info.frozen_ms,
+            round_prior_ms: info.round_prior_ms,
+            reason: info.reason,
+            decision: None,
+            decision_version: self.review_decision_version,
+            fixed_end_ms: None,
+            continue_after: false,
+            click_ms: None,
+            sync_state: crate::storage::journal::ReviewSyncState::Pending,
+            sync_error: None,
+        };
+        let _ = journal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .save_review_draft(&rec);
+        self.persist_snapshot_local();
+    }
+
+    fn enter_away(&mut self, away_start_ms: i64, reason: AwayReason, cx: &mut Context<AppState>) {
+        if !self.timer.is_running() {
+            return;
+        }
+        let now = platform::now();
+        if !self.timer.enter_away(now, away_start_ms, reason) {
+            return;
+        }
+        self.review_auto_shown = false;
+        self.review_continue_after = false;
+        self.pending_intent = None;
+        self.manual_review = false;
+        self.save_review_draft();
+        cx.notify();
+    }
+
+    fn enter_review(&mut self, returned_at_ms: i64, cx: &mut Context<AppState>) {
+        if !self.timer.is_away() {
+            return;
+        }
+        if !self.timer.enter_review(returned_at_ms) {
+            return;
+        }
+        self.manual_review = false;
+        self.save_review_draft();
+        self.show_review_card(true, cx);
+        cx.notify();
+    }
+
+    /// Confirm a manually verified range after a restart while still Away.
+    pub fn confirm_manual_review(&mut self, end_ms: i64, cx: &mut Context<AppState>) {
+        if !self.timer.is_away() {
+            return;
+        }
+        self.timer.enter_review(end_ms);
+        self.manual_review = false;
+        self.save_review_draft();
+        self.show_review_card(false, cx);
+        cx.notify();
+    }
+
+    /// Apply the user's decision. The remote finish is submitted through the
+    /// worker with the fixed end time; a continue intent is remembered until
+    /// the previous segment settles.
+    pub fn resolve_review(&mut self, decision: ReviewDecision, cx: &mut Context<AppState>) {
+        let now = platform::now();
+        let Some((effect, _total)) = self.timer.resolve_review(decision, now) else {
+            return;
+        };
+        let TimerEffect::FinishSegment {
+            segment_id,
+            parent,
+            started_at_ms,
+            ended_at_ms,
+            elapsed_ms,
+        } = effect
+        else {
+            return;
+        };
+        let title = segment_title(&parent.title, started_at_ms, Some(ended_at_ms), elapsed_ms);
+        let continue_after = self.review_continue_after
+            || matches!(self.pending_intent, Some(PendingIntent::Play));
+        let click_ms = now.wall_ms;
+        let decision_version = self.review_decision_version.saturating_add(1);
+        self.persist_snapshot_local();
+        if let Some(worker) = &self.worker {
+            worker.send(WorkerCommand::SettleReview {
+                segment_id,
+                decision,
+                decision_version,
+                ended_at_ms,
+                elapsed_ms,
+                title,
+                snapshot: self.timer.snapshot(),
+                continue_after,
+                click_ms: Some(click_ms),
+            });
+        }
+        self.review_decision_version = decision_version;
+        if continue_after {
+            self.pending_continue = Some(click_ms);
+        }
+        match self.pending_intent.take() {
+            Some(PendingIntent::Stop) => {
+                self.timer.reset_to_idle();
+                self.persist_snapshot_local();
+            }
+            Some(PendingIntent::SwitchTask(task_id)) => {
+                self.apply_select_task_id(task_id, cx);
+            }
+            _ => {}
+        }
+        self.close_review_card(cx);
+        cx.notify();
+    }
+
+    pub fn on_review_settled(
+        &mut self,
+        segment_id: Uuid,
+        ok: bool,
+        duplicate: bool,
+        error: Option<String>,
+        cx: &mut Context<AppState>,
+    ) {
+        if ok {
+            if let Some(journal) = &self.journal {
+                let _ = journal
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .mark_review_done(segment_id);
+            }
+            if duplicate {
+                self.pending_continue = None;
+                self.continue_prompt_pending = false;
+            } else if self.continue_prompt_pending {
+                // The previous write failed at decision time; the intent is
+                // preserved but the waiting time must not be back-filled.
+                self.continue_prompt_pending = false;
+                self.pending_continue = None;
+                self.notice = Some("上一段已写入 Vikunja，请手动继续计时。".into());
+            } else if let Some(click_ms) = self.pending_continue.take() {
+                if self.timer.is_paused() {
+                    let now = platform::now();
+                    if let Some(effect) = self.timer.continue_round_at(click_ms, now) {
+                        self.dispatch_step(
+                            Step {
+                                effects: vec![effect],
+                                ..Default::default()
+                            },
+                            cx,
+                        );
+                    }
+                }
+            }
+        } else {
+            let message = error.unwrap_or_else(|| "未知错误".to_string());
+            if self.pending_continue.take().is_some() {
+                self.continue_prompt_pending = true;
+            }
+            self.notice = Some(format!(
+                "上段写入失败：{message}。继续意图已保留，恢复后请手动继续计时。"
+            ));
+            if let Some(journal) = &self.journal {
+                let _ = journal
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .mark_review_pending_error(segment_id, message);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn on_review_conflict(&mut self, message: String, cx: &mut Context<AppState>) {
+        self.show_message(
+            "远端记录已被修改",
+            format!("{message}\n\n请先在 Vikunja 中检查该子任务，然后重新处理这段时间。"),
+            "知道了",
+            MessageAction::Close,
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Sample idle input. Only a running timer can enter Away; a still-Away
+    /// interval returns on the first observed new input. Input while locked is
+    /// ignored, and an automatic wake is never treated as a return.
+    fn sample_idle(&mut self, cx: &mut Context<AppState>) {
+        if self.session_locked {
+            return;
+        }
+        if self.timer.is_running() {
+            if !self.config.idle.enabled {
+                return;
+            }
+            let sample = sample_idle();
+            self.idle_sample = Some(sample);
+            let Some(_idle_ms) = sample.idle_ms else {
+                return;
+            };
+            let Some(last_input) = sample.last_input_ms() else {
+                return;
+            };
+            let Some(segment_start) = self.timer.active().map(|a| a.started_wall_ms) else {
+                return;
+            };
+            let now = platform::now();
+            let threshold = self.config.idle.threshold_ms();
+            if is_idle(now, last_input, segment_start, threshold) {
+                let away_start = idle_origin_ms(last_input, segment_start);
+                self.enter_away(away_start, AwayReason::Idle, cx);
+            }
+        } else if self.timer.is_away() {
+            let sample = sample_idle();
+            self.idle_sample = Some(sample);
+            let Some(_idle_ms) = sample.idle_ms else {
+                return;
+            };
+            let Some(last_input) = sample.last_input_ms() else {
+                return;
+            };
+            let Some(info) = self.timer.review() else {
+                return;
+            };
+            if last_input > info.away_start_ms {
+                self.enter_review(last_input, cx);
+            }
+        }
+    }
+
+    fn on_session_event(&mut self, event: SessionEvent, cx: &mut Context<AppState>) {
+        let now = platform::now();
+        match event {
+            SessionEvent::Lock => {
+                self.session_locked = true;
+                if self.config.idle.pause_on_lock && self.timer.is_running() {
+                    self.enter_away(now.wall_ms, AwayReason::Locked, cx);
+                } else if self.timer.is_away() && self.timer.merge_away_start(now.wall_ms) {
+                    self.save_review_draft();
+                }
+            }
+            SessionEvent::Unlock => {
+                self.session_locked = false;
+                if self.timer.is_away() && !self.session_suspended {
+                    self.enter_review(now.wall_ms, cx);
+                }
+            }
+            SessionEvent::Suspend => {
+                self.session_suspended = true;
+                if self.config.idle.pause_on_sleep && self.timer.is_running() {
+                    self.enter_away(now.wall_ms, AwayReason::Suspended, cx);
+                } else if self.timer.is_away() && self.timer.merge_away_start(now.wall_ms) {
+                    self.save_review_draft();
+                }
+            }
+            SessionEvent::ResumeAutomatic => {
+                self.session_suspended = false;
+                // Automatic wake does not mean the person returned; wait for
+                // unlock or new input.
+            }
+            SessionEvent::Logoff => {
+                self.persist_snapshot_local();
+                self.quit_now(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Close the review card when the foreground window moves away from it.
+    /// The initial foreground window is remembered so an auto-shown card does
+    /// not close immediately; the first foreground change afterwards collapses
+    /// it.
+    fn poll_review_foreground(&mut self, cx: &mut Context<AppState>) {
+        if !self.review_open {
+            return;
+        }
+        let fg = platform::foreground_window();
+        if fg == self.windows.review_hwnd {
+            self.review_seen_active = true;
+            return;
+        }
+        if self.review_seen_active || self.review_initial_fg.is_some_and(|initial| initial != fg)
+        {
+            self.close_review_card(cx);
         }
     }
 
@@ -1148,6 +2085,11 @@ impl AppState {
             self.open_settings(cx);
             return;
         }
+        if self.timer.is_away_or_review() {
+            self.pending_intent = Some(PendingIntent::Play);
+            self.show_review_card(false, cx);
+            return;
+        }
         if self.timer.is_running() {
             return;
         }
@@ -1181,6 +2123,11 @@ impl AppState {
         if !self.timer.is_running() {
             return;
         }
+        // Sample once before pausing so an unnoticed absence is not lost.
+        self.sample_idle(cx);
+        if !self.timer.is_running() {
+            return;
+        }
         let step = self.timer.handle(Action::Pause, platform::now(), None);
         self.dispatch_step(step, cx);
     }
@@ -1189,11 +2136,27 @@ impl AppState {
         if self.timer.is_idle() {
             return;
         }
+        if self.timer.is_away_or_review() {
+            self.pending_intent = Some(PendingIntent::Stop);
+            self.show_review_card(false, cx);
+            return;
+        }
+        self.sample_idle(cx);
+        if self.timer.is_away_or_review() {
+            self.pending_intent = Some(PendingIntent::Stop);
+            self.show_review_card(false, cx);
+            return;
+        }
         let step = self.timer.handle(Action::Stop, platform::now(), None);
         self.dispatch_step(step, cx);
     }
 
     pub fn toggle_play(&mut self, cx: &mut Context<AppState>) {
+        if self.timer.is_away_or_review() {
+            self.pending_intent = Some(PendingIntent::Play);
+            self.show_review_card(false, cx);
+            return;
+        }
         if self.timer.is_running() {
             self.pause(cx);
         } else {
@@ -1351,6 +2314,12 @@ impl AppState {
 
     /// Called by the picker when the user confirms a task (Enter or click).
     pub fn select_task(&mut self, task_id: i64, cx: &mut Context<AppState>) {
+        if self.timer.is_away_or_review() {
+            self.pending_intent = Some(PendingIntent::SwitchTask(task_id));
+            self.close_picker(cx);
+            self.show_review_card(false, cx);
+            return;
+        }
         if self.timer.parent().map(|p| p.id) == Some(task_id) {
             // Selecting the current task only closes the picker.
             self.close_picker(cx);
@@ -1413,6 +2382,13 @@ impl AppState {
                 if uncertain == 0 {
                     self.uncertain = None;
                     self.parked_uncertain = None;
+                }
+                if state == SyncState::Clean
+                    && self.continue_prompt_pending
+                    && !self.timer.is_running()
+                {
+                    self.continue_prompt_pending = false;
+                    self.notice = Some("上一段已写入 Vikunja，请手动继续计时。".into());
                 }
                 self.close_dialog_if_idle(cx);
                 cx.notify();
@@ -1518,6 +2494,17 @@ impl AppState {
                 self.ensure_dialog_window(cx);
                 cx.notify();
             }
+            WorkerEvent::ReviewSettled {
+                segment_id,
+                ok,
+                duplicate,
+                error,
+            } => {
+                self.on_review_settled(segment_id, ok, duplicate, error, cx);
+            }
+            WorkerEvent::ReviewConflict { message } => {
+                self.on_review_conflict(message, cx);
+            }
         }
     }
 
@@ -1566,7 +2553,7 @@ impl AppState {
         _local_active_session: Option<Uuid>,
         cx: &mut Context<AppState>,
     ) {
-        let local_active = if self.timer.is_running() {
+        let local_active = if self.timer.is_running() || self.timer.is_away_or_review() {
             let parent_title = self
                 .timer
                 .parent()
@@ -1911,6 +2898,13 @@ impl AppState {
     // -----------------------------------------------------------------
 
     pub fn request_exit(&mut self, cx: &mut Context<AppState>) {
+        if self.timer.is_away_or_review() {
+            self.exit_hold_enabled = false;
+            self.exit_dialog_open = true;
+            self.ensure_dialog_window(cx);
+            cx.notify();
+            return;
+        }
         if self.timer.is_running() {
             let established = self
                 .timer
@@ -1947,6 +2941,18 @@ impl AppState {
             let step = self.timer.handle(Action::Stop, platform::now(), None);
             self.dispatch_step(step, cx);
         }
+        self.persist_snapshot_local();
+        self.quit_now(cx);
+    }
+
+    /// Save the pending review draft and quit. The review is restored on the
+    /// next start and can then be resolved.
+    pub fn exit_save_pending_and_quit(&mut self, cx: &mut Context<AppState>) {
+        if !self.timer.is_away_or_review() {
+            return;
+        }
+        self.exit_dialog_open = false;
+        self.save_review_draft();
         self.persist_snapshot_local();
         self.quit_now(cx);
     }
@@ -2036,6 +3042,7 @@ impl AppState {
 
         if !same_active && self.active_instance_id.is_some() {
             let busy = self.timer.is_running()
+                || self.timer.is_away_or_review()
                 || self
                     .journal
                     .as_ref()
@@ -2048,7 +3055,7 @@ impl AppState {
                 || matches!(self.sync.state, SyncState::Pending | SyncState::Conflict);
             if busy {
                 return Err(
-                    "当前实例仍有进行中的计时或待同步操作，请先停止计时并等待同步完成后再切换实例。"
+                    "当前实例仍有进行中的计时、待确认的空闲记录或待同步操作，请先处理后再切换实例。"
                         .into(),
                 );
             }
@@ -2095,6 +3102,12 @@ impl AppState {
         new_config.active_instance = Some(instance_id.clone());
         new_config.window.always_on_top = draft.always_on_top;
         new_config.window.remember_position = draft.remember_position;
+        new_config.idle = IdlePrefs {
+            enabled: draft.idle_enabled,
+            threshold_minutes: draft.idle_threshold_minutes,
+            pause_on_lock: draft.pause_on_lock,
+            pause_on_sleep: draft.pause_on_sleep,
+        };
 
         if let Err(err) = new_config.save_atomic(&self.config_path) {
             if new_credential_written {
@@ -2164,6 +3177,12 @@ impl AppState {
                         }
                     }
                     self.timer = timer;
+                    self.review_decision_version = 0;
+                    self.review_continue_after = false;
+                    self.pending_continue = None;
+                    self.continue_prompt_pending = false;
+                    self.pending_intent = None;
+                    self.manual_review = self.timer.is_away();
                     self.sync = SyncInfo::default();
                     if let Some(worker) = &self.worker {
                         worker.send(WorkerCommand::Configure {

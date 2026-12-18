@@ -451,20 +451,25 @@ impl Render for PickerView {
         }
 
         // Keep the popup attached to the bar when the result count changes.
+        // Resize asynchronously: SetWindowPos inside render would re-enter
+        // GPUI's owned App borrow through WM_SIZE.
         if (model.height - self.last_height).abs() > 0.5 {
             if let (Some(hwnd), Some(bar)) = (self.self_hwnd, self.bar_hwnd) {
-                if let Some(place) =
-                    platform::place_popup_vertical(bar, PICKER_WIDTH, model.height, 6.0)
-                {
-                    platform::move_resize_window_logical(
-                        hwnd,
-                        place.x,
-                        place.y,
-                        PICKER_WIDTH,
-                        model.height,
-                        place.scale,
-                    );
-                }
+                let height = model.height;
+                crate::app::schedule_window_op(cx.foreground_executor(), move || {
+                    if let Some(place) =
+                        platform::place_popup_vertical(bar, PICKER_WIDTH, height, 6.0)
+                    {
+                        platform::move_resize_window_logical(
+                            hwnd,
+                            place.x,
+                            place.y,
+                            PICKER_WIDTH,
+                            height,
+                            place.scale,
+                        );
+                    }
+                });
             }
             self.last_height = model.height;
         }
@@ -631,9 +636,7 @@ impl Render for PickerView {
             .px(px(10.0))
             .pt(px(PAD_TOP))
             .pb(px(PAD_BOTTOM))
-            .bg(rgb(theme::ELEVATED_BG))
-            .border_1()
-            .border_color(rgb(theme::BORDER))
+            .bg(rgb(theme::BAR_BG))
             .font_family(theme::FONT_UI)
             .text_size(px(14.0))
             .text_color(rgb(theme::TEXT))

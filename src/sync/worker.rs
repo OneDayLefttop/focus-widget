@@ -21,8 +21,10 @@ use crate::api::client::{
 };
 use crate::api::relations::relation_has_child;
 use crate::api::tasks::{PatchTaskRequest, Project, Task};
-use crate::domain::session::{SessionMarker, format_utc, segment_title};
-use crate::domain::timer::{SyncState, TimerSnapshot};
+use crate::domain::session::{
+    SessionMarker, format_utc, local_datetime, parse_task_time, segment_title,
+};
+use crate::domain::timer::{ReviewDecision, SyncState, TimerSnapshot};
 use crate::secret::SecretString;
 use crate::storage::journal::{FinishState, Journal, SegmentRecord, StepState};
 use crate::sync::recovery::{ReconcileResult, find_open_records, reconcile_create_match};
@@ -92,6 +94,19 @@ pub enum WorkerCommand {
         elapsed_ms: u64,
         title: String,
         snapshot: TimerSnapshot,
+    },
+    /// Settle a pending absence interval. The decision and the fixed end are
+    /// persisted in one journal transaction before the remote PATCH is sent.
+    SettleReview {
+        segment_id: Uuid,
+        decision: ReviewDecision,
+        decision_version: u32,
+        ended_at_ms: i64,
+        elapsed_ms: u64,
+        title: String,
+        snapshot: TimerSnapshot,
+        continue_after: bool,
+        click_ms: Option<i64>,
     },
     PersistSnapshot {
         snapshot: TimerSnapshot,
@@ -177,6 +192,17 @@ pub enum WorkerEvent {
         segment_id: Uuid,
         error: Option<String>,
     },
+    /// Result of settling an absence interval.
+    ReviewSettled {
+        segment_id: Uuid,
+        ok: bool,
+        duplicate: bool,
+        error: Option<String>,
+    },
+    /// The remote child task was modified and must not be overwritten.
+    ReviewConflict {
+        message: String,
+    },
 }
 
 pub struct WorkerHandle {
@@ -242,6 +268,9 @@ struct WorkerState {
     /// Segments for which a re-check confirmed that no remote task exists;
     /// only these may be resent after an uncertain creation.
     recheck_ok: HashSet<Uuid>,
+    /// Review settlements whose PATCH is still pending; when the finish step
+    /// eventually completes, a `ReviewSettled` event is emitted.
+    reviews_in_flight: HashSet<Uuid>,
 }
 
 impl WorkerState {
@@ -300,6 +329,7 @@ async fn worker_main(
         next_retry: None,
         backoff: INITIAL_BACKOFF,
         recheck_ok: HashSet::new(),
+        reviews_in_flight: HashSet::new(),
     };
     loop {
         let sleep_until = state
@@ -361,6 +391,31 @@ async fn handle_command(state: &mut WorkerState, command: WorkerCommand) -> bool
                 log::warn!("finish requested for unknown segment {segment_id}");
             }
             drain(state).await;
+        }
+        WorkerCommand::SettleReview {
+            segment_id,
+            decision,
+            decision_version,
+            ended_at_ms,
+            elapsed_ms,
+            title,
+            snapshot,
+            continue_after,
+            click_ms,
+        } => {
+            save_snapshot(state, &snapshot);
+            settle_review(
+                state,
+                segment_id,
+                decision,
+                decision_version,
+                ended_at_ms,
+                elapsed_ms,
+                title,
+                continue_after,
+                click_ms,
+            )
+            .await;
         }
         WorkerCommand::PersistSnapshot { snapshot } => {
             save_snapshot(state, &snapshot);
@@ -485,7 +540,7 @@ fn save_segment(state: &WorkerState, rec: &SegmentRecord) {
 enum StepOutcome {
     Progressed,
     Conflict,
-    Retry(String),
+    Retry,
 }
 
 async fn drain(state: &mut WorkerState) {
@@ -517,7 +572,7 @@ async fn drain(state: &mut WorkerState) {
         };
         match process_segment_step(&mut *state, &client, rec).await {
             StepOutcome::Progressed => continue,
-            StepOutcome::Conflict | StepOutcome::Retry(_) => break,
+            StepOutcome::Conflict | StepOutcome::Retry => break,
         }
     }
     state.emit_final_status();
@@ -614,7 +669,7 @@ async fn process_segment_step(
                     }
                 } else {
                     save_segment(state, &rec);
-                    StepOutcome::Retry(err.to_string())
+                    StepOutcome::Retry
                 }
             }
         };
@@ -655,7 +710,7 @@ async fn process_segment_step(
                     }
                     // Confirmed absent: retrying the relation POST is safe.
                     save_segment(state, &rec);
-                    return StepOutcome::Retry(err.to_string());
+                    return StepOutcome::Retry;
                 }
                 Err(check_err) => {
                     rec.relation_state = StepState::Uncertain;
@@ -673,7 +728,7 @@ async fn process_segment_step(
             }
         }
         save_segment(state, &rec);
-        return StepOutcome::Retry(err.to_string());
+        return StepOutcome::Retry;
     }
 
     // Step 3: finish the subtask (PATCH only this child).
@@ -684,7 +739,7 @@ async fn process_segment_step(
         let Some(child_id) = rec.child_task_id else {
             rec.finish_error = Some("缺少子任务 ID，无法完成结算。".into());
             save_segment(state, &rec);
-            return StepOutcome::Retry("缺少子任务 ID".into());
+            return StepOutcome::Retry;
         };
         let title = rec.finish_title.clone().unwrap_or_else(|| {
             segment_title(
@@ -702,17 +757,118 @@ async fn process_segment_step(
                 rec.finish_error = None;
                 rec.attempts = rec.attempts.saturating_add(1);
                 save_segment(state, &rec);
+                if state.reviews_in_flight.remove(&rec.segment_id) {
+                    let _ = state.with_journal(|j| j.mark_review_done(rec.segment_id));
+                    state.emit(WorkerEvent::ReviewSettled {
+                        segment_id: rec.segment_id,
+                        ok: true,
+                        duplicate: false,
+                        error: None,
+                    });
+                }
                 StepOutcome::Progressed
             }
             Err(err) => {
                 rec.attempts = rec.attempts.saturating_add(1);
                 rec.finish_error = Some(err.to_string());
                 save_segment(state, &rec);
-                StepOutcome::Retry(err.to_string())
+                StepOutcome::Retry
             }
         };
     }
     StepOutcome::Progressed
+}
+
+async fn settle_review(
+    state: &mut WorkerState,
+    segment_id: Uuid,
+    decision: ReviewDecision,
+    decision_version: u32,
+    ended_at_ms: i64,
+    elapsed_ms: u64,
+    title: String,
+    continue_after: bool,
+    click_ms: Option<i64>,
+) {
+    // Read the remote child first. A successful read proves whether it was
+    // modified; an offline read failure still allows local settlement.
+    if let Some(client) = state.client.clone() {
+        let child_id = state.with_journal(|j| {
+            j.get_segment(segment_id)
+                .ok()
+                .flatten()
+                .and_then(|s| s.child_task_id)
+        });
+        if let Some(child_id) = child_id {
+            if let Ok(task) = client.get_task(child_id).await {
+                let remote_end = parse_task_time(task.end_date.as_deref());
+                if task.done || remote_end.is_some() {
+                    let message = format!(
+                        "子任务 #{child_id} 已被修改（完成状态：{}，结束时间：{}）。",
+                        if task.done { "已完成" } else { "未完成" },
+                        remote_end
+                            .map(local_datetime)
+                            .unwrap_or_else(|| "未设置".into())
+                    );
+                    let _ = state
+                        .with_journal(|j| j.mark_review_conflict(segment_id, message.clone()));
+                    state.emit(WorkerEvent::ReviewConflict { message });
+                    state.emit_final_status();
+                    return;
+                }
+            }
+        }
+    }
+    let applied = state
+        .with_journal(|j| {
+            j.settle_review(
+                segment_id,
+                decision,
+                decision_version,
+                ended_at_ms,
+                elapsed_ms,
+                title,
+                continue_after,
+                click_ms,
+            )
+        })
+        .unwrap_or(false);
+    if !applied {
+        state.emit(WorkerEvent::ReviewSettled {
+            segment_id,
+            ok: true,
+            duplicate: true,
+            error: None,
+        });
+        return;
+    }
+    drain(state).await;
+    let rec = state.with_journal(|j| j.get_segment(segment_id).ok().flatten());
+    let settled = rec
+        .as_ref()
+        .map(|r| r.finish_state == FinishState::Done)
+        .unwrap_or(false);
+    if settled {
+        let _ = state.with_journal(|j| j.mark_review_done(segment_id));
+        state.emit(WorkerEvent::ReviewSettled {
+            segment_id,
+            ok: true,
+            duplicate: false,
+            error: None,
+        });
+    } else {
+        let error = rec
+            .as_ref()
+            .and_then(|r| r.finish_error.clone())
+            .unwrap_or_else(|| "网络不可用，已保存本地结算".into());
+        state.reviews_in_flight.insert(segment_id);
+        state.emit(WorkerEvent::ReviewSettled {
+            segment_id,
+            ok: false,
+            duplicate: false,
+            error: Some(error),
+        });
+    }
 }
 
 async fn reconcile_remote_create(

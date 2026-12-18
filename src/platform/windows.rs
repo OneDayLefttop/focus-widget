@@ -1,6 +1,9 @@
 //! Windows-specific helpers: monotonic wall clock, single instance,
 //! Credential Manager, topmost windows, work-area clamping and popup placement.
 
+pub mod idle;
+pub mod session;
+
 use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -286,9 +289,70 @@ pub fn place_popup_vertical(
     Some(PopupPlacement { x, y, scale })
 }
 
-/// Place a popup near a point given in the anchor window's logical coordinates
-/// (used for right-click menus).
+/// Place the idle review card 8 px from the bar. It is left-aligned with the
+/// bar by default and right-aligned when the work area has no room on the
+/// right. It opens below the bar, or above when there is not enough room.
 #[cfg(windows)]
+pub fn place_review_card(
+    anchor_hwnd: isize,
+    width_logical: f32,
+    height_logical: f32,
+    gap_logical: f32,
+) -> Option<PopupPlacement> {
+    let (left, top, width, height) = client_rect_on_screen(anchor_hwnd)?;
+    let work = work_area_for_hwnd(anchor_hwnd)?;
+    let scale = work.scale.max(0.5);
+    let ax = left as f32 / scale;
+    let ay = top as f32 / scale;
+    let ah = height as f32 / scale;
+    let aw = width as f32 / scale;
+    let wl = work.left as f32 / scale;
+    let wt = work.top as f32 / scale;
+    let wr = work.right as f32 / scale;
+    let wb = work.bottom as f32 / scale;
+
+    let mut x = ax;
+    if x + width_logical > wr {
+        x = ax + aw - width_logical;
+    }
+    let x = x.clamp(wl, (wr - width_logical).max(wl));
+
+    let space_below = wb - (ay + ah);
+    let space_above = ay - wt;
+    let y = if space_below >= height_logical + gap_logical || space_below >= space_above {
+        ay + ah + gap_logical
+    } else {
+        ay - height_logical - gap_logical
+    };
+    let y = y.clamp(wt, (wb - height_logical).max(wt));
+    Some(PopupPlacement { x, y, scale })
+}
+
+/// Hide or show a window without activating it. Used for the reusable
+/// tooltip popup so hover changes never create/destroy windows repeatedly.
+#[cfg(windows)]
+pub fn show_window_no_activate(raw_hwnd: isize, show: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow};
+    let cmd = if show { SW_SHOWNOACTIVATE } else { SW_HIDE };
+    unsafe {
+        let _ = ShowWindow(hwnd_from_raw(raw_hwnd), cmd);
+    }
+}
+
+/// Raw HWND of the current foreground window, or None when unavailable.
+#[cfg(windows)]
+pub fn foreground_window() -> Option<isize> {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_invalid() {
+        None
+    } else {
+        Some(hwnd.0 as isize)
+    }
+}
+
+/// Place a popup near a point given in the anchor window's logical coordinates
+/// (used for right-click menus).#[cfg(windows)]
 pub fn place_popup_at_local_point(
     anchor_hwnd: isize,
     local_x: f32,
@@ -336,7 +400,11 @@ pub fn center_popup_on_hwnd_monitor(
     Some(PopupPlacement { x, y, scale })
 }
 
-/// Move and resize a window using logical coordinates on the given scale.
+/// Move and resize a window using logical **client** coordinates on the given
+/// scale. SetWindowPos operates on the outer window rect, so invisible frame
+/// borders are added by the difference between the window and client rects
+/// (the same adjustment GPUI performs internally). Without it the Compact
+/// client area ends up smaller than Mini/design sizes.
 #[cfg(windows)]
 pub fn move_resize_window_logical(
     raw_hwnd: isize,
@@ -346,18 +414,41 @@ pub fn move_resize_window_logical(
     height: f32,
     scale: f32,
 ) -> bool {
+    use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::{
-        SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetWindowPos,
+        GetClientRect, GetWindowRect, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
+        SetWindowPos,
     };
+    let hwnd = hwnd_from_raw(raw_hwnd);
     let scale = scale.max(0.5);
+    let (width_offset, height_offset) = unsafe {
+        let mut window_rect = RECT::default();
+        let mut client_rect = RECT::default();
+        if GetWindowRect(hwnd, &mut window_rect).is_ok()
+            && GetClientRect(hwnd, &mut client_rect).is_ok()
+        {
+            (
+                (window_rect.right - window_rect.left) - (client_rect.right - client_rect.left),
+                (window_rect.bottom - window_rect.top) - (client_rect.bottom - client_rect.top),
+            )
+        } else {
+            (0, 0)
+        }
+    };
+    let left_offset = width_offset / 2;
+    let top_offset = height_offset / 2;
+    let outer_x = (x * scale).round() as i32 - left_offset;
+    let outer_y = (y * scale).round() as i32 - top_offset;
+    let outer_w = (width * scale).round().max(1.0) as i32 + width_offset;
+    let outer_h = (height * scale).round().max(1.0) as i32 + height_offset;
     let result = unsafe {
         SetWindowPos(
-            hwnd_from_raw(raw_hwnd),
+            hwnd,
             None,
-            (x * scale).round() as i32,
-            (y * scale).round() as i32,
-            (width * scale).round().max(1.0) as i32,
-            (height * scale).round().max(1.0) as i32,
+            outer_x,
+            outer_y,
+            outer_w,
+            outer_h,
             SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
         )
     };
@@ -453,6 +544,21 @@ pub fn place_popup_at_local_point(
     _width_logical: f32,
     _height_logical: f32,
 ) -> Option<PopupPlacement> {
+    None
+}
+#[cfg(not(windows))]
+pub fn place_review_card(
+    _anchor_hwnd: isize,
+    _width_logical: f32,
+    _height_logical: f32,
+    _gap_logical: f32,
+) -> Option<PopupPlacement> {
+    None
+}
+#[cfg(not(windows))]
+pub fn show_window_no_activate(_raw_hwnd: isize, _show: bool) {}
+#[cfg(not(windows))]
+pub fn foreground_window() -> Option<isize> {
     None
 }
 #[cfg(not(windows))]

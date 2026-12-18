@@ -70,7 +70,65 @@ pub enum SyncState {
     Conflict,
 }
 
+/// Why the running segment was frozen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AwayReason {
+    Idle,
+    Locked,
+    Suspended,
+}
+
+impl AwayReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AwayReason::Idle => "idle",
+            AwayReason::Locked => "locked",
+            AwayReason::Suspended => "suspended",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "locked" => AwayReason::Locked,
+            "suspended" => AwayReason::Suspended,
+            _ => AwayReason::Idle,
+        }
+    }
+}
+
+/// User decision for a pending absence interval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewDecision {
+    /// Count the interval as work on the original task.
+    Include,
+    /// Do not count the interval; the rest stays local only.
+    Rest,
+}
+
+impl ReviewDecision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReviewDecision::Include => "include",
+            ReviewDecision::Rest => "rest",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "include" => Some(ReviewDecision::Include),
+            "rest" => Some(ReviewDecision::Rest),
+            _ => None,
+        }
+    }
+}
+
 /// Timer state as described in the design document.
+///
+/// `Away` and `Review` freeze the round at the moment the user left. The
+/// remote child task stays open until the user decides what to do with the
+/// interval, so no `FinishSegment` is emitted when entering either state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TimerState {
     Idle {
@@ -80,6 +138,25 @@ pub enum TimerState {
         parent: i64,
         segment: Uuid,
         prior_ms: u64,
+    },
+    Away {
+        parent: i64,
+        segment: Uuid,
+        /// Round time accumulated by earlier segments.
+        prior_ms: u64,
+        /// Current segment elapsed at `away_start_ms`.
+        frozen_ms: u64,
+        away_start_ms: i64,
+        reason: AwayReason,
+    },
+    Review {
+        parent: i64,
+        segment: Uuid,
+        prior_ms: u64,
+        frozen_ms: u64,
+        away_start_ms: i64,
+        returned_at_ms: i64,
+        reason: AwayReason,
     },
     Paused {
         parent: i64,
@@ -115,10 +192,32 @@ impl ActiveSegment {
         now.mono_ms.saturating_sub(self.chunk_started_mono_ms)
     }
 
+    /// Segment elapsed at a wall-clock instant. Used to freeze the segment at
+    /// the last input time when entering `Away`.
+    pub fn elapsed_at_wall_ms(&self, wall_ms: i64) -> u64 {
+        if wall_ms <= self.chunk_started_wall_ms {
+            return self.prior_ms;
+        }
+        self.prior_ms
+            .saturating_add((wall_ms - self.chunk_started_wall_ms) as u64)
+    }
+
     /// Total elapsed time of this segment.
     pub fn elapsed_ms(&self, now: Now) -> u64 {
         self.prior_ms.saturating_add(self.chunk_elapsed_ms(now))
     }
+}
+
+/// Snapshot of a pending absence interval shown by the review card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewInfo {
+    pub parent: i64,
+    pub segment: Uuid,
+    pub round_prior_ms: u64,
+    pub frozen_ms: u64,
+    pub away_start_ms: i64,
+    pub returned_at_ms: Option<i64>,
+    pub reason: AwayReason,
 }
 
 /// Persistent snapshot of the timer machine.
@@ -221,6 +320,19 @@ impl Timer {
         matches!(self.state, TimerState::Running { .. })
     }
 
+    pub fn is_away(&self) -> bool {
+        matches!(self.state, TimerState::Away { .. })
+    }
+
+    pub fn is_review(&self) -> bool {
+        matches!(self.state, TimerState::Review { .. })
+    }
+
+    /// True while the round is frozen waiting for an idle decision.
+    pub fn is_away_or_review(&self) -> bool {
+        self.is_away() || self.is_review()
+    }
+
     pub fn is_paused(&self) -> bool {
         matches!(self.state, TimerState::Paused { .. })
     }
@@ -233,7 +345,10 @@ impl Timer {
     pub fn selected_id(&self) -> Option<i64> {
         match &self.state {
             TimerState::Idle { selected } => *selected,
-            TimerState::Running { parent, .. } | TimerState::Paused { parent, .. } => Some(*parent),
+            TimerState::Running { parent, .. }
+            | TimerState::Away { parent, .. }
+            | TimerState::Review { parent, .. }
+            | TimerState::Paused { parent, .. } => Some(*parent),
         }
     }
 
@@ -244,7 +359,16 @@ impl Timer {
 
     /// Current segment elapsed time (not the round total).
     pub fn current_segment_elapsed_ms(&self, now: Now) -> u64 {
-        self.active.as_ref().map(|a| a.elapsed_ms(now)).unwrap_or(0)
+        match &self.state {
+            TimerState::Away { frozen_ms, .. } | TimerState::Review { frozen_ms, .. } => {
+                *frozen_ms
+            }
+            _ => self
+                .active
+                .as_ref()
+                .map(|a| a.elapsed_ms(now))
+                .unwrap_or(0),
+        }
     }
 
     /// Cumulative time of the current round:
@@ -256,6 +380,279 @@ impl Timer {
             TimerState::Running { prior_ms, .. } => {
                 prior_ms.saturating_add(self.current_segment_elapsed_ms(now))
             }
+            TimerState::Away {
+                prior_ms, frozen_ms, ..
+            }
+            | TimerState::Review {
+                prior_ms, frozen_ms, ..
+            } => prior_ms.saturating_add(*frozen_ms),
+        }
+    }
+
+    /// Frozen round time while away/reviewing, or `None` while not frozen.
+    pub fn frozen_round_ms(&self) -> Option<u64> {
+        match &self.state {
+            TimerState::Away {
+                prior_ms, frozen_ms, ..
+            }
+            | TimerState::Review {
+                prior_ms, frozen_ms, ..
+            } => Some(prior_ms.saturating_add(*frozen_ms)),
+            _ => None,
+        }
+    }
+
+    /// Pending review interval, if any.
+    pub fn review(&self) -> Option<ReviewInfo> {
+        match &self.state {
+            TimerState::Away {
+                parent,
+                segment,
+                prior_ms,
+                frozen_ms,
+                away_start_ms,
+                reason,
+                ..
+            } => Some(ReviewInfo {
+                parent: *parent,
+                segment: *segment,
+                round_prior_ms: *prior_ms,
+                frozen_ms: *frozen_ms,
+                away_start_ms: *away_start_ms,
+                returned_at_ms: None,
+                reason: *reason,
+            }),
+            TimerState::Review {
+                parent,
+                segment,
+                prior_ms,
+                frozen_ms,
+                away_start_ms,
+                returned_at_ms,
+                reason,
+            } => Some(ReviewInfo {
+                parent: *parent,
+                segment: *segment,
+                round_prior_ms: *prior_ms,
+                frozen_ms: *frozen_ms,
+                away_start_ms: *away_start_ms,
+                returned_at_ms: Some(*returned_at_ms),
+                reason: *reason,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Freeze the running round because the user left.
+    ///
+    /// `away_start_ms` is the last input time (or the segment start when the
+    /// last input predates it). The segment stays open remotely.
+    pub fn enter_away(
+        &mut self,
+        now: Now,
+        away_start_ms: i64,
+        reason: AwayReason,
+    ) -> bool {
+        let TimerState::Running {
+            parent,
+            segment,
+            prior_ms,
+        } = self.state.clone()
+        else {
+            return false;
+        };
+        let Some(active) = self.active.as_ref() else {
+            return false;
+        };
+        let away_start_ms = away_start_ms.max(active.started_wall_ms);
+        let frozen_ms = active.elapsed_at_wall_ms(away_start_ms);
+        self.state = TimerState::Away {
+            parent,
+            segment,
+            prior_ms,
+            frozen_ms,
+            away_start_ms,
+            reason,
+        };
+        let _ = now;
+        true
+    }
+
+    /// Keep the earlier away start when a lock/suspend event arrives while the
+    /// user is already away. The frozen segment time is recomputed for the
+    /// earlier instant.
+    pub fn merge_away_start(&mut self, event_ms: i64) -> bool {
+        let TimerState::Away { away_start_ms, .. } = &self.state else {
+            return false;
+        };
+        if event_ms >= *away_start_ms {
+            return false;
+        }
+        let frozen = self
+            .active
+            .as_ref()
+            .map(|a| a.elapsed_at_wall_ms(event_ms))
+            .unwrap_or(0);
+        if let TimerState::Away {
+            away_start_ms,
+            frozen_ms,
+            ..
+        } = &mut self.state
+        {
+            *away_start_ms = event_ms;
+            *frozen_ms = frozen;
+        }
+        true
+    }
+
+    /// The user returned: fix the end of the pending interval.
+    pub fn enter_review(&mut self, returned_at_ms: i64) -> bool {
+        let TimerState::Away {
+            parent,
+            segment,
+            prior_ms,
+            frozen_ms,
+            away_start_ms,
+            reason,
+        } = self.state.clone()
+        else {
+            return false;
+        };
+        let returned_at_ms = returned_at_ms.max(away_start_ms);
+        self.state = TimerState::Review {
+            parent,
+            segment,
+            prior_ms,
+            frozen_ms,
+            away_start_ms,
+            returned_at_ms,
+            reason,
+        };
+        true
+    }
+
+    /// Resolve the pending interval. Emits the finish effect for the open
+    /// segment with the fixed end time. The round ends paused; a following
+    /// continue is started by [`Timer::continue_round_at`] once the previous
+    /// segment has settled remotely.
+    pub fn resolve_review(
+        &mut self,
+        decision: ReviewDecision,
+        now: Now,
+    ) -> Option<(TimerEffect, u64)> {
+        let TimerState::Review {
+            parent,
+            segment,
+            prior_ms,
+            frozen_ms,
+            away_start_ms,
+            returned_at_ms,
+            ..
+        } = self.state.clone()
+        else {
+            return None;
+        };
+        let (ended_at_ms, segment_elapsed) = match decision {
+            ReviewDecision::Include => {
+                let extra = (returned_at_ms.saturating_sub(away_start_ms)).max(0) as u64;
+                (returned_at_ms, frozen_ms.saturating_add(extra))
+            }
+            ReviewDecision::Rest => (away_start_ms, frozen_ms),
+        };
+        if self.active.as_ref().map(|a| a.segment_id) != Some(segment) {
+            return None;
+        }
+        let effect = self.finish_active_at(ended_at_ms, segment_elapsed, now);
+        let total = prior_ms.saturating_add(segment_elapsed);
+        self.state = TimerState::Paused {
+            parent,
+            elapsed_ms: total,
+        };
+        self.paused_elapsed_ms = total;
+        Some((effect, total))
+    }
+
+    /// Start a new segment after a resolved review. The segment begins at
+    /// `click_ms` (the moment the user confirmed), so the wait for the previous
+    /// settlement counts once the segment exists.
+    pub fn continue_round_at(&mut self, click_ms: i64, now: Now) -> Option<TimerEffect> {
+        let TimerState::Paused {
+            parent, elapsed_ms, ..
+        } = self.state.clone()
+        else {
+            return None;
+        };
+        let meta = self.parent.clone().filter(|p| p.id == parent)?;
+        let mut effect = self.start_segment(meta, elapsed_ms, now, None);
+        if let Some(active) = self.active.as_mut() {
+            active.started_wall_ms = click_ms;
+            active.chunk_started_wall_ms = now.wall_ms;
+            active.chunk_started_mono_ms = now.mono_ms;
+            active.prior_ms = now.wall_ms.saturating_sub(click_ms).max(0) as u64;
+            if let TimerEffect::StartSegment {
+                started_at_ms, ..
+            } = &mut effect
+            {
+                *started_at_ms = click_ms;
+            }
+        }
+        Some(effect)
+    }
+
+    fn start_segment(
+        &mut self,
+        parent: TaskRef,
+        round_prior_ms: u64,
+        now: Now,
+        child_task_id: Option<i64>,
+    ) -> TimerEffect {
+        let segment_id = Uuid::new_v4();
+        let parent_id = parent.id;
+        let started_wall_ms = now.wall_ms;
+        self.active = Some(ActiveSegment {
+            segment_id,
+            parent_id,
+            started_wall_ms,
+            chunk_started_wall_ms: now.wall_ms,
+            chunk_started_mono_ms: now.mono_ms,
+            prior_ms: 0,
+            rollback_reported: false,
+            child_task_id,
+        });
+        self.state = TimerState::Running {
+            parent: parent_id,
+            segment: segment_id,
+            prior_ms: round_prior_ms,
+        };
+        self.paused_elapsed_ms = 0;
+        self.parent = Some(parent.clone());
+        TimerEffect::StartSegment {
+            segment_id,
+            parent,
+            started_at_ms: started_wall_ms,
+            round_prior_ms,
+        }
+    }
+
+    /// Finish the open segment at an explicit end time with an explicit
+    /// elapsed duration. Used by the idle review decisions.
+    fn finish_active_at(&mut self, ended_at_ms: i64, elapsed_ms: u64, _now: Now) -> TimerEffect {
+        let active = self.active.take().expect("active segment");
+        let parent = self.parent.clone().unwrap_or_else(|| TaskRef {
+            id: active.parent_id,
+            project_id: 0,
+            title: String::new(),
+            project_title: String::new(),
+            project_path: String::new(),
+            identifier: None,
+            project_color: None,
+        });
+        TimerEffect::FinishSegment {
+            segment_id: active.segment_id,
+            parent,
+            started_at_ms: active.started_wall_ms,
+            ended_at_ms: ended_at_ms.max(active.started_wall_ms),
+            elapsed_ms,
         }
     }
 
@@ -297,41 +694,6 @@ impl Timer {
         let mut notices = Vec::new();
         self.reconcile_sleep(now, &mut notices);
         notices.into_iter().next()
-    }
-
-    fn start_segment(
-        &mut self,
-        parent: TaskRef,
-        round_prior_ms: u64,
-        now: Now,
-        child_task_id: Option<i64>,
-    ) -> TimerEffect {
-        let segment_id = Uuid::new_v4();
-        let parent_id = parent.id;
-        let started_wall_ms = now.wall_ms;
-        self.active = Some(ActiveSegment {
-            segment_id,
-            parent_id,
-            started_wall_ms,
-            chunk_started_wall_ms: now.wall_ms,
-            chunk_started_mono_ms: now.mono_ms,
-            prior_ms: 0,
-            rollback_reported: false,
-            child_task_id,
-        });
-        self.state = TimerState::Running {
-            parent: parent_id,
-            segment: segment_id,
-            prior_ms: round_prior_ms,
-        };
-        self.paused_elapsed_ms = 0;
-        self.parent = Some(parent.clone());
-        TimerEffect::StartSegment {
-            segment_id,
-            parent,
-            started_at_ms: started_wall_ms,
-            round_prior_ms,
-        }
     }
 
     fn finish_active(&mut self, now: Now, notices: &mut Vec<ClockNotice>) -> Option<(TimerEffect, u64)> {
@@ -421,6 +783,9 @@ impl Timer {
                             self.active = None;
                         }
                     }
+                    // A pending absence must be resolved first; the caller
+                    // reopens the review card instead of switching tasks.
+                    TimerState::Away { .. } | TimerState::Review { .. } => {}
                 }
             }
             Action::Play => match self.state.clone() {
@@ -453,6 +818,8 @@ impl Timer {
                         None => step.open_picker = true,
                     }
                 }
+                // Pending absence: the caller opens the review card.
+                TimerState::Away { .. } | TimerState::Review { .. } => {}
             },
             Action::Pause => {
                 if let TimerState::Running { parent, .. } = self.state.clone() {
@@ -491,6 +858,8 @@ impl Timer {
                     };
                     self.paused_elapsed_ms = 0;
                 }
+                // Pending absence must be resolved before the round can end.
+                TimerState::Away { .. } | TimerState::Review { .. } => {}
                 TimerState::Idle { .. } => {}
             },
             Action::Retry | Action::Quit => {}
@@ -546,7 +915,9 @@ impl Timer {
     }
 
     /// Restore a timer from a persisted snapshot. A running segment resumes
-    /// from its original start time (downtime is counted).
+    /// from its original start time (downtime is counted). A frozen Away or
+    /// Review interval is restored as-is: the pending time must never be
+    /// extended by "now".
     pub fn from_snapshot(snapshot: &TimerSnapshot, now: Now) -> Self {
         let mut timer = Timer {
             state: snapshot.state.clone().unwrap_or(TimerState::Idle { selected: None }),
@@ -554,19 +925,26 @@ impl Timer {
             active: snapshot.active.clone(),
             paused_elapsed_ms: snapshot.paused_elapsed_ms,
         };
+        let frozen = timer.is_away_or_review();
         if let Some(active) = timer.active.as_mut() {
-            // The previous process's monotonic clock is meaningless here: fold
-            // everything since the last persisted chunk into prior_ms and
-            // start a fresh monotonic chunk at "now". The original start time
-            // is preserved for titles and remote start_date.
-            let since_chunk = now.wall_ms.saturating_sub(active.chunk_started_wall_ms);
-            if since_chunk > 0 {
-                active.prior_ms = active.prior_ms.saturating_add(since_chunk as u64);
-                active.chunk_started_wall_ms = now.wall_ms;
-            } else if since_chunk < 0 {
-                active.rollback_reported = true;
+            if frozen {
+                // Keep the recorded chunk so a later decision can compute the
+                // exact fixed end. Only the monotonic clock needs rebasing.
+                active.chunk_started_mono_ms = now.mono_ms;
+            } else {
+                // The previous process's monotonic clock is meaningless here:
+                // fold everything since the last persisted chunk into prior_ms
+                // and start a fresh monotonic chunk at "now". The original
+                // start time is preserved for titles and remote start_date.
+                let since_chunk = now.wall_ms.saturating_sub(active.chunk_started_wall_ms);
+                if since_chunk > 0 {
+                    active.prior_ms = active.prior_ms.saturating_add(since_chunk as u64);
+                    active.chunk_started_wall_ms = now.wall_ms;
+                } else if since_chunk < 0 {
+                    active.rollback_reported = true;
+                }
+                active.chunk_started_mono_ms = now.mono_ms;
             }
-            active.chunk_started_mono_ms = now.mono_ms;
         }
         match &timer.state {
             TimerState::Running { .. } if timer.active.is_none() => {
@@ -594,6 +972,15 @@ pub fn format_hms(ms: u64) -> String {
     let minutes = (total_seconds % 3600) / 60;
     let seconds = total_seconds % 60;
     format!("{hours:02}:{minutes:02}:{seconds:02}")
+}
+
+/// Format milliseconds as `HH:MM`, truncating to whole minutes. Hours grow
+/// beyond 99 without wrapping.
+pub fn format_hm(ms: u64) -> String {
+    let total_minutes = ms / 60_000;
+    let hours = total_minutes / 60;
+    let minutes = total_minutes % 60;
+    format!("{hours:02}:{minutes:02}")
 }
 
 #[cfg(test)]
@@ -842,6 +1229,157 @@ mod tests {
         assert!(t.is_running());
         assert_eq!(t.elapsed_ms(now(1_060_000, 500)), 60_000);
         assert_eq!(t.active_segment_id(), Some(seg));
+    }
+
+    #[test]
+    fn away_review_include_example_is_42_minutes() {
+        let mut t = Timer::new();
+        let a = task(1001, 7, "DuckDB 性能优化");
+        let start = 9 * 3_600_000;
+        t.handle(Action::Select(1001), now(start, 0), Some(a.clone()));
+        t.handle(Action::Play, now(start, 0), Some(a));
+        // 09:30 last input, threshold reached at 09:35.
+        assert!(t.enter_away(now(start + 35 * 60_000, 35 * 60_000), start + 30 * 60_000, AwayReason::Idle));
+        assert!(t.is_away());
+        // Frozen: still 30 minutes at 09:42, no remote effect emitted.
+        assert_eq!(t.elapsed_ms(now(start + 42 * 60_000, 42 * 60_000)), 30 * 60_000);
+        assert_eq!(t.frozen_round_ms(), Some(30 * 60_000));
+        // Return at 09:42.
+        assert!(t.enter_review(start + 42 * 60_000));
+        assert!(t.is_review());
+        assert_eq!(t.elapsed_ms(now(start + 44 * 60_000, 44 * 60_000)), 30 * 60_000);
+        let (effect, total) = t
+            .resolve_review(ReviewDecision::Include, now(start + 44 * 60_000, 44 * 60_000))
+            .expect("resolved");
+        let TimerEffect::FinishSegment {
+            ended_at_ms,
+            elapsed_ms,
+            started_at_ms,
+            ..
+        } = effect
+        else {
+            panic!("expected finish");
+        };
+        assert_eq!(started_at_ms, start);
+        assert_eq!(ended_at_ms, start + 42 * 60_000);
+        assert_eq!(elapsed_ms, 42 * 60_000);
+        assert_eq!(total, 42 * 60_000);
+        assert!(t.is_paused());
+        assert_eq!(t.elapsed_ms(now(start + 44 * 60_000, 44 * 60_000)), 42 * 60_000);
+    }
+
+    #[test]
+    fn away_review_rest_example_is_30_minutes() {
+        let mut t = Timer::new();
+        let a = task(1, 1, "A");
+        let start = 9 * 3_600_000;
+        t.handle(Action::Select(1), now(start, 0), Some(a.clone()));
+        t.handle(Action::Play, now(start, 0), Some(a));
+        t.enter_away(now(start + 35 * 60_000, 0), start + 30 * 60_000, AwayReason::Idle);
+        t.enter_review(start + 42 * 60_000);
+        let (effect, total) = t
+            .resolve_review(ReviewDecision::Rest, now(start + 44 * 60_000, 0))
+            .expect("resolved");
+        let TimerEffect::FinishSegment {
+            ended_at_ms,
+            elapsed_ms,
+            ..
+        } = effect
+        else {
+            panic!("expected finish");
+        };
+        assert_eq!(ended_at_ms, start + 30 * 60_000);
+        assert_eq!(elapsed_ms, 30 * 60_000);
+        assert_eq!(total, 30 * 60_000);
+        assert_eq!(t.snapshot().state, Some(TimerState::Paused { parent: 1, elapsed_ms: 30 * 60_000 }));
+    }
+
+    #[test]
+    fn continue_after_review_starts_at_click_time() {
+        let mut t = Timer::new();
+        let a = task(1, 1, "A");
+        let start = 9 * 3_600_000;
+        t.handle(Action::Select(1), now(start, 0), Some(a.clone()));
+        t.handle(Action::Play, now(start, 0), Some(a));
+        t.enter_away(now(start + 35 * 60_000, 0), start + 30 * 60_000, AwayReason::Idle);
+        t.enter_review(start + 42 * 60_000);
+        t.resolve_review(ReviewDecision::Include, now(start + 44 * 60_000, 0));
+        let click_ms = start + 44 * 60_000;
+        let effect = t
+            .continue_round_at(click_ms, now(click_ms, 0))
+            .expect("continue");
+        let TimerEffect::StartSegment {
+            started_at_ms,
+            round_prior_ms,
+            ..
+        } = effect
+        else {
+            panic!("expected start");
+        };
+        assert_eq!(started_at_ms, click_ms);
+        assert_eq!(round_prior_ms, 42 * 60_000);
+        assert!(t.is_running());
+        assert_eq!(t.elapsed_ms(now(click_ms + 60_000, 60_000)), 43 * 60_000);
+    }
+
+    #[test]
+    fn frozen_review_snapshot_is_not_extended_by_restore() {
+        let mut t = Timer::new();
+        let a = task(1, 1, "A");
+        let start = 9 * 3_600_000;
+        t.handle(Action::Select(1), now(start, 0), Some(a.clone()));
+        t.handle(Action::Play, now(start, 0), Some(a));
+        t.enter_away(now(start + 35 * 60_000, 0), start + 30 * 60_000, AwayReason::Idle);
+        t.enter_review(start + 42 * 60_000);
+        let snapshot = t.snapshot();
+        // Restored ten minutes later; the pending interval stays 30–42.
+        let restored = Timer::from_snapshot(&snapshot, now(start + 52 * 60_000, 1_000));
+        assert!(restored.is_review());
+        assert_eq!(restored.elapsed_ms(now(start + 52 * 60_000, 1_000)), 30 * 60_000);
+        let info = restored.review().expect("review");
+        assert_eq!(info.away_start_ms, start + 30 * 60_000);
+        assert_eq!(info.returned_at_ms, Some(start + 42 * 60_000));
+    }
+
+    #[test]
+    fn merge_away_start_keeps_earlier_instant() {
+        let mut t = Timer::new();
+        let a = task(1, 1, "A");
+        let start = 9 * 3_600_000;
+        t.handle(Action::Select(1), now(start, 0), Some(a.clone()));
+        t.handle(Action::Play, now(start, 0), Some(a));
+        t.enter_away(now(start + 35 * 60_000, 0), start + 30 * 60_000, AwayReason::Idle);
+        assert!(t.merge_away_start(start + 28 * 60_000));
+        assert_eq!(t.review().unwrap().away_start_ms, start + 28 * 60_000);
+        assert_eq!(t.elapsed_ms(now(start + 40 * 60_000, 0)), 28 * 60_000);
+        assert!(!t.merge_away_start(start + 31 * 60_000));
+    }
+
+    #[test]
+    fn actions_during_away_do_not_skip_review() {
+        let mut t = Timer::new();
+        let a = task(1, 1, "A");
+        let start = 9 * 3_600_000;
+        t.handle(Action::Select(1), now(start, 0), Some(a.clone()));
+        t.handle(Action::Play, now(start, 0), Some(a));
+        t.enter_away(now(start + 35 * 60_000, 0), start + 30 * 60_000, AwayReason::Idle);
+        for action in [Action::Pause, Action::Stop] {
+            let step = t.handle(action, now(start + 36 * 60_000, 0), None);
+            assert!(step.effects.is_empty());
+            assert!(t.is_away());
+        }
+        let b = task(2, 1, "B");
+        let step = t.handle(Action::Select(2), now(start + 36 * 60_000, 0), Some(b));
+        assert!(step.effects.is_empty());
+        assert!(t.is_away());
+        assert_eq!(t.selected_id(), Some(1));
+    }
+
+    #[test]
+    fn format_hm_truncates_and_does_not_wrap_after_99_hours() {
+        assert_eq!(format_hm(30 * 60_000 + 18_000), "00:30");
+        assert_eq!(format_hm(59 * 60_000 + 59_999), "00:59");
+        assert_eq!(format_hm(100 * 3_600_000 + 61_000), "100:01");
     }
 
     #[test]

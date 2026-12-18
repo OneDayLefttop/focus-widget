@@ -6,7 +6,7 @@
 
 use gpui::{
     AppContext, Context, Entity, FocusHandle, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseUpEvent, Render, Window, WindowControlArea, div, prelude::*, px, rgb,
+    MouseUpEvent, Render, Window, div, prelude::*, px, rgb,
 };
 
 use crate::api::client::{
@@ -14,7 +14,7 @@ use crate::api::client::{
 };
 use crate::app::AppState;
 use crate::secret::SecretString;
-use crate::storage::config::SearchScope;
+use crate::storage::config::{IdlePrefs, SearchScope};
 use crate::ui::icons;
 use crate::ui::menu::{MenuAction, menu_height};
 use crate::ui::text_input::{TextInput, TextInputEvent};
@@ -29,6 +29,10 @@ pub struct SettingsDraft {
     pub always_on_top: bool,
     pub remember_position: bool,
     pub clear_saved_token: bool,
+    pub idle_enabled: bool,
+    pub idle_threshold_minutes: u32,
+    pub pause_on_lock: bool,
+    pub pause_on_sleep: bool,
 }
 
 impl Default for SettingsDraft {
@@ -41,6 +45,10 @@ impl Default for SettingsDraft {
             always_on_top: true,
             remember_position: true,
             clear_saved_token: false,
+            idle_enabled: true,
+            idle_threshold_minutes: 5,
+            pause_on_lock: true,
+            pause_on_sleep: true,
         }
     }
 }
@@ -149,6 +157,10 @@ impl SettingsView {
                 always_on_top: s.config.window.always_on_top,
                 remember_position: s.config.window.remember_position,
                 clear_saved_token: false,
+                idle_enabled: s.config.idle.enabled,
+                idle_threshold_minutes: s.config.idle.threshold_minutes,
+                pause_on_lock: s.config.idle.pause_on_lock,
+                pause_on_sleep: s.config.idle.pause_on_sleep,
             };
             let saved = lookup_saved_token(s, &draft.url, draft.allow_loopback_http);
             (draft, saved)
@@ -265,6 +277,32 @@ impl SettingsView {
 
     fn toggle_remember_position(&mut self, cx: &mut Context<Self>) {
         self.draft.remember_position = !self.draft.remember_position;
+        cx.notify();
+    }
+
+    fn toggle_idle_enabled(&mut self, cx: &mut Context<Self>) {
+        self.draft.idle_enabled = !self.draft.idle_enabled;
+        cx.notify();
+    }
+
+    fn toggle_pause_on_lock(&mut self, cx: &mut Context<Self>) {
+        self.draft.pause_on_lock = !self.draft.pause_on_lock;
+        cx.notify();
+    }
+
+    fn toggle_pause_on_sleep(&mut self, cx: &mut Context<Self>) {
+        self.draft.pause_on_sleep = !self.draft.pause_on_sleep;
+        cx.notify();
+    }
+
+    fn cycle_idle_threshold(&mut self, cx: &mut Context<Self>) {
+        let options = IdlePrefs::THRESHOLD_OPTIONS;
+        let current = options
+            .iter()
+            .position(|m| *m == self.draft.idle_threshold_minutes)
+            .unwrap_or(0);
+        let next = options[(current + 1) % options.len()];
+        self.draft.idle_threshold_minutes = next;
         cx.notify();
     }
 
@@ -489,7 +527,7 @@ impl SettingsView {
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (report_text, report_color, report_detail, _) = {
             let s = self.state.read(cx);
             self.report_view(s)
@@ -513,45 +551,7 @@ impl Render for SettingsView {
             theme::TEXT_DIM
         };
 
-        // ---- header -----------------------------------------------------
-        let close_button = div()
-            .id("settings-close")
-            .size(px(28.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(6.0))
-            .cursor_pointer()
-            .hover(|style| style.bg(rgb(theme::SURFACE)))
-            .aria_label("关闭设置")
-            .child(icons::icon(icons::CLOSE, 16.0, theme::TEXT_MUTED))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                    this.close_window(window, cx);
-                }),
-            );
-
-        let header = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .h(px(44.0))
-            .px(px(20.0))
-            .child(
-                div()
-                    .id("settings-drag")
-                    .flex_1()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .text_size(px(17.0))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TEXT))
-                    .child("设置")
-                    .window_control_area(WindowControlArea::Drag),
-            )
-            .child(close_button);
+        // The settings page keeps the system title bar, so no custom header.
 
         // ---- URL --------------------------------------------------------
         let url_field = div()
@@ -909,6 +909,114 @@ impl Render for SettingsView {
                 }),
             );
 
+        // ---- 计时 → 空闲检测 ---------------------------------------------
+        let idle_enabled_row = div()
+            .id("toggle-idle-enabled")
+            .h(px(30.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .cursor_pointer()
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(rgb(theme::TEXT))
+                    .child("启用空闲检测"),
+            )
+            .child(toggle_switch(self.draft.idle_enabled))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                    this.toggle_idle_enabled(cx)
+                }),
+            );
+
+        let threshold_row = div()
+            .id("idle-threshold")
+            .h(px(30.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .cursor_pointer()
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(rgb(theme::TEXT))
+                    .child("空闲阈值"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(px(13.0))
+                    .text_color(rgb(theme::ACCENT))
+                    .child(format!("{} 分钟", self.draft.idle_threshold_minutes))
+                    .child(icons::icon(icons::CHEVRON_DOWN, 14.0, theme::TEXT_MUTED)),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                    this.cycle_idle_threshold(cx)
+                }),
+            );
+
+        let pause_lock_row = div()
+            .id("toggle-pause-lock")
+            .h(px(30.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .cursor_pointer()
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(rgb(theme::TEXT))
+                    .child("锁屏时立即暂停"),
+            )
+            .child(toggle_switch(self.draft.pause_on_lock))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                    this.toggle_pause_on_lock(cx)
+                }),
+            );
+
+        let pause_sleep_row = div()
+            .id("toggle-pause-sleep")
+            .h(px(30.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .cursor_pointer()
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(rgb(theme::TEXT))
+                    .child("休眠时立即暂停"),
+            )
+            .child(toggle_switch(self.draft.pause_on_sleep))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                    this.toggle_pause_on_sleep(cx)
+                }),
+            );
+
+        let idle_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(field_label("计时 → 空闲检测"))
+            .child(idle_enabled_row)
+            .child(threshold_row)
+            .child(pause_lock_row)
+            .child(pause_sleep_row)
+            .child(helper_text(
+                "默认每 10 秒采样，离开后每 2 秒检查返回。常驻条退出后无法检测空闲。",
+                theme::TEXT_DIM,
+            ));
+
         // ---- footer -----------------------------------------------------
         let cancel_button = div()
             .id("settings-cancel")
@@ -952,15 +1060,16 @@ impl Render for SettingsView {
             );
 
         let mut body = div()
+            .id("settings-body")
             .flex_1()
             .min_h(px(0.0))
             .flex()
             .flex_col()
             .gap(px(10.0))
             .px(px(20.0))
-            .pt(px(2.0))
+            .pt(px(12.0))
             .pb(px(10.0))
-            .overflow_hidden()
+            .overflow_y_scroll()
             .child(url_block)
             .child(token_block)
             .child(connection_row)
@@ -972,7 +1081,9 @@ impl Render for SettingsView {
                     .flex_col()
                     .child(topmost_row)
                     .child(remember_row),
-            );
+            )
+            .child(div().h(px(1.0)).w_full().bg(rgb(theme::BORDER)))
+            .child(idle_section);
         if let Some(error) = &self.error {
             body = body.child(
                 div()
@@ -999,16 +1110,13 @@ impl Render for SettingsView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(theme::ELEVATED_BG))
-            .border_1()
-            .border_color(rgb(theme::BORDER))
+            .bg(rgb(theme::BAR_BG))
             .font_family(theme::FONT_UI)
             .text_size(px(14.0))
             .text_color(rgb(theme::TEXT))
             .key_context("Settings")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
-            .child(header)
             .child(body)
             .child(footer)
     }

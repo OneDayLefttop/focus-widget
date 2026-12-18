@@ -10,7 +10,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::api::tasks::{Project, Task};
-use crate::domain::timer::{TaskRef, TimerSnapshot};
+use crate::domain::timer::{AwayReason, ReviewDecision, TaskRef, TimerSnapshot};
 
 #[derive(Debug, thiserror::Error)]
 pub enum JournalError {
@@ -174,6 +174,56 @@ impl PendingSummary {
     }
 }
 
+/// Remote settlement state of a review decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewSyncState {
+    Pending,
+    Done,
+    Conflict,
+}
+
+impl ReviewSyncState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReviewSyncState::Pending => "pending",
+            ReviewSyncState::Done => "done",
+            ReviewSyncState::Conflict => "conflict",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "done" => ReviewSyncState::Done,
+            "conflict" => ReviewSyncState::Conflict,
+            _ => ReviewSyncState::Pending,
+        }
+    }
+}
+
+/// One pending absence interval and the user's decision for it.
+///
+/// The record is keyed by the open segment UUID. A decision is applied at
+/// most once per `decision_version`; retries and duplicate clicks are ignored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewRecord {
+    pub segment_id: Uuid,
+    pub parent: TaskRef,
+    pub owner_id: String,
+    pub started_at_ms: i64,
+    pub away_start_ms: i64,
+    pub returned_at_ms: Option<i64>,
+    pub frozen_ms: u64,
+    pub round_prior_ms: u64,
+    pub reason: AwayReason,
+    pub decision: Option<ReviewDecision>,
+    pub decision_version: u32,
+    pub fixed_end_ms: Option<i64>,
+    pub continue_after: bool,
+    pub click_ms: Option<i64>,
+    pub sync_state: ReviewSyncState,
+    pub sync_error: Option<String>,
+}
+
 pub struct Journal {
     conn: Connection,
 }
@@ -234,6 +284,25 @@ impl Journal {
              CREATE TABLE IF NOT EXISTS tasks_cache (
                  id INTEGER PRIMARY KEY,
                  json TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS reviews (
+                 segment_id TEXT PRIMARY KEY,
+                 parent_json TEXT NOT NULL,
+                 owner_id TEXT NOT NULL,
+                 started_at_ms INTEGER NOT NULL,
+                 away_start_ms INTEGER NOT NULL,
+                 returned_at_ms INTEGER,
+                 frozen_ms INTEGER NOT NULL,
+                 round_prior_ms INTEGER NOT NULL DEFAULT 0,
+                 reason TEXT NOT NULL DEFAULT 'idle',
+                 decision TEXT,
+                 decision_version INTEGER NOT NULL DEFAULT 0,
+                 fixed_end_ms INTEGER,
+                 continue_after INTEGER NOT NULL DEFAULT 0,
+                 click_ms INTEGER,
+                 sync_state TEXT NOT NULL DEFAULT 'pending',
+                 sync_error TEXT,
+                 updated_at_ms INTEGER NOT NULL DEFAULT 0
              );",
         )?;
         Ok(())
@@ -270,6 +339,224 @@ impl Journal {
             Some(json) => Ok(Some(serde_json::from_str(&json)?)),
             None => Ok(None),
         }
+    }
+
+    // ----- pending review ------------------------------------------------
+
+    /// Insert or refresh the draft for an open segment. An existing decision
+    /// is never overwritten by a later draft.
+    pub fn save_review_draft(&self, rec: &ReviewRecord) -> Result<(), JournalError> {
+        self.conn.execute(
+            "INSERT INTO reviews (segment_id, parent_json, owner_id, started_at_ms, away_start_ms, returned_at_ms, frozen_ms, round_prior_ms, reason, decision, decision_version, fixed_end_ms, continue_after, click_ms, sync_state, sync_error, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+             ON CONFLICT(segment_id) DO UPDATE SET
+                away_start_ms = excluded.away_start_ms,
+                returned_at_ms = COALESCE(reviews.returned_at_ms, excluded.returned_at_ms),
+                frozen_ms = excluded.frozen_ms,
+                round_prior_ms = excluded.round_prior_ms,
+                reason = excluded.reason,
+                updated_at_ms = excluded.updated_at_ms
+             WHERE reviews.decision IS NULL",
+            params![
+                rec.segment_id.to_string(),
+                serde_json::to_string(&rec.parent)?,
+                rec.owner_id,
+                rec.started_at_ms,
+                rec.away_start_ms,
+                rec.returned_at_ms,
+                rec.frozen_ms as i64,
+                rec.round_prior_ms as i64,
+                rec.reason.as_str(),
+                rec.decision.map(|d| d.as_str()),
+                rec.decision_version as i64,
+                rec.fixed_end_ms,
+                rec.continue_after as i64,
+                rec.click_ms,
+                rec.sync_state.as_str(),
+                rec.sync_error,
+                now_ms(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn row_to_review(row: &Row<'_>) -> rusqlite::Result<ReviewRecord> {
+        let segment_id: String = row.get(0)?;
+        let parent_json: String = row.get(1)?;
+        let reason: String = row.get(8)?;
+        let decision: Option<String> = row.get(9)?;
+        let decision_version: i64 = row.get(10)?;
+        let frozen: i64 = row.get(6)?;
+        let round_prior: i64 = row.get(7)?;
+        let continue_after: i64 = row.get(12)?;
+        let sync_state: String = row.get(14)?;
+        let parent: TaskRef = serde_json::from_str(&parent_json).unwrap_or_else(|_| TaskRef {
+            id: 0,
+            project_id: 0,
+            title: String::new(),
+            project_title: String::new(),
+            project_path: String::new(),
+            identifier: None,
+            project_color: None,
+        });
+        Ok(ReviewRecord {
+            segment_id: Uuid::parse_str(&segment_id).unwrap_or_else(|_| Uuid::nil()),
+            parent,
+            owner_id: row.get(2)?,
+            started_at_ms: row.get(3)?,
+            away_start_ms: row.get(4)?,
+            returned_at_ms: row.get(5)?,
+            frozen_ms: frozen.max(0) as u64,
+            round_prior_ms: round_prior.max(0) as u64,
+            reason: AwayReason::parse(&reason),
+            decision: decision.as_deref().and_then(ReviewDecision::parse),
+            decision_version: decision_version.max(0) as u32,
+            fixed_end_ms: row.get(11)?,
+            continue_after: continue_after != 0,
+            click_ms: row.get(13)?,
+            sync_state: ReviewSyncState::parse(&sync_state),
+            sync_error: row.get(15)?,
+        })
+    }
+
+    pub fn load_review(&self, segment_id: Uuid) -> Result<Option<ReviewRecord>, JournalError> {
+        let rec = self
+            .conn
+            .query_row(
+                "SELECT segment_id, parent_json, owner_id, started_at_ms, away_start_ms, returned_at_ms, frozen_ms, round_prior_ms, reason, decision, decision_version, fixed_end_ms, continue_after, click_ms, sync_state, sync_error FROM reviews WHERE segment_id = ?1",
+                params![segment_id.to_string()],
+                Self::row_to_review,
+            )
+            .optional()?;
+        Ok(rec)
+    }
+
+    /// The most recent unresolved review, if any.
+    pub fn load_pending_review(&self) -> Result<Option<ReviewRecord>, JournalError> {
+        let rec = self
+            .conn
+            .query_row(
+                "SELECT segment_id, parent_json, owner_id, started_at_ms, away_start_ms, returned_at_ms, frozen_ms, round_prior_ms, reason, decision, decision_version, fixed_end_ms, continue_after, click_ms, sync_state, sync_error FROM reviews WHERE decision IS NULL ORDER BY updated_at_ms DESC LIMIT 1",
+                [],
+                Self::row_to_review,
+            )
+            .optional()?;
+        Ok(rec)
+    }
+
+    /// A decided review whose remote settlement has not completed yet. Used
+    /// on restart to restore a pending continue intent.
+    pub fn load_unsettled_review(&self) -> Result<Option<ReviewRecord>, JournalError> {
+        let rec = self
+            .conn
+            .query_row(
+                "SELECT segment_id, parent_json, owner_id, started_at_ms, away_start_ms, returned_at_ms, frozen_ms, round_prior_ms, reason, decision, decision_version, fixed_end_ms, continue_after, click_ms, sync_state, sync_error FROM reviews WHERE decision IS NOT NULL AND sync_state != 'done' ORDER BY updated_at_ms DESC LIMIT 1",
+                [],
+                Self::row_to_review,
+            )
+            .optional()?;
+        Ok(rec)
+    }
+
+    /// Apply a decision in the same transaction that records the fixed end
+    /// point and the finish intent. Returns false when the version is stale or
+    /// the review was already decided, which blocks duplicate submissions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn settle_review(
+        &self,
+        segment_id: Uuid,
+        decision: ReviewDecision,
+        decision_version: u32,
+        fixed_end_ms: i64,
+        segment_elapsed_ms: u64,
+        finish_title: String,
+        continue_after: bool,
+        click_ms: Option<i64>,
+    ) -> Result<bool, JournalError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let current: Option<(Option<String>, i64)> = tx
+            .query_row(
+                "SELECT decision, decision_version FROM reviews WHERE segment_id = ?1",
+                params![segment_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((existing_decision, existing_version)) = current else {
+            return Ok(false);
+        };
+        if existing_decision.is_some() {
+            return Ok(false);
+        }
+        if existing_version.saturating_add(1) != i64::from(decision_version) {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE reviews SET decision = ?2, decision_version = ?3, fixed_end_ms = ?4, continue_after = ?5, click_ms = ?6, sync_state = 'pending', sync_error = NULL, updated_at_ms = ?7 WHERE segment_id = ?1",
+            params![
+                segment_id.to_string(),
+                decision.as_str(),
+                decision_version as i64,
+                fixed_end_ms,
+                continue_after as i64,
+                click_ms,
+                now_ms(),
+            ],
+        )?;
+        tx.execute(
+            "UPDATE segments SET ended_at_ms = ?2, elapsed_ms = ?3, finish_title = ?4, finish_state = 'pending', finish_error = NULL, updated_at_ms = ?5 WHERE segment_id = ?1",
+            params![
+                segment_id.to_string(),
+                fixed_end_ms,
+                segment_elapsed_ms as i64,
+                finish_title,
+                now_ms(),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn mark_review_pending_error(
+        &self,
+        segment_id: Uuid,
+        error: String,
+    ) -> Result<bool, JournalError> {
+        let changed = self.conn.execute(
+            "UPDATE reviews SET sync_state = 'pending', sync_error = ?2, updated_at_ms = ?3 WHERE segment_id = ?1 AND sync_state != 'done'",
+            params![segment_id.to_string(), error, now_ms()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn mark_review_done(&self, segment_id: Uuid) -> Result<bool, JournalError> {
+        let changed = self.conn.execute(
+            "UPDATE reviews SET sync_state = 'done', sync_error = NULL, updated_at_ms = ?2 WHERE segment_id = ?1",
+            params![segment_id.to_string(), now_ms()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn mark_review_conflict(
+        &self,
+        segment_id: Uuid,
+        error: String,
+    ) -> Result<bool, JournalError> {
+        let changed = self.conn.execute(
+            "UPDATE reviews SET sync_state = 'conflict', sync_error = ?2, updated_at_ms = ?3 WHERE segment_id = ?1",
+            params![segment_id.to_string(), error, now_ms()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// True while any review is undecided or its remote settlement has not
+    /// completed. New segments must not start while this is true.
+    pub fn has_pending_review(&self) -> Result<bool, JournalError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM reviews WHERE decision IS NULL OR sync_state != 'done'",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
     }
 
     // ----- segments -------------------------------------------------------
@@ -434,6 +721,9 @@ impl Journal {
     /// (create/relation/finish) or needs user confirmation. New segments must
     /// not start while this is true.
     pub fn has_unsettled(&self) -> Result<bool, JournalError> {
+        if self.has_pending_review()? {
+            return Ok(true);
+        }
         Ok(self
             .list_segments()?
             .iter()
@@ -619,6 +909,100 @@ mod tests {
         assert_eq!(summary.uncertain, 1);
         assert!(summary.message.unwrap().contains("不确定"));
         assert!(journal.has_unsettled().unwrap());
+    }
+
+    fn new_review(id: Uuid) -> ReviewRecord {
+        ReviewRecord {
+            segment_id: id,
+            parent: task_ref(1001),
+            owner_id: "fw-test".into(),
+            started_at_ms: 1000,
+            away_start_ms: 2000,
+            returned_at_ms: Some(3000),
+            frozen_ms: 1000,
+            round_prior_ms: 0,
+            reason: AwayReason::Idle,
+            decision: None,
+            decision_version: 0,
+            fixed_end_ms: None,
+            continue_after: false,
+            click_ms: None,
+            sync_state: ReviewSyncState::Pending,
+            sync_error: None,
+        }
+    }
+
+    #[test]
+    fn review_draft_is_preserved_and_settle_is_version_deduped() {
+        let journal = Journal::open_in_memory().unwrap();
+        let id = Uuid::new_v4();
+        journal.insert_segment(&new_segment(id)).unwrap();
+        let draft = new_review(id);
+        journal.save_review_draft(&draft).unwrap();
+        assert!(journal.has_pending_review().unwrap());
+        assert!(journal.has_unsettled().unwrap());
+        // A later Away draft must not overwrite an existing returned_at_ms.
+        let mut late = draft.clone();
+        late.returned_at_ms = Some(4000);
+        journal.save_review_draft(&late).unwrap();
+        let loaded = journal.load_pending_review().unwrap().unwrap();
+        assert_eq!(loaded.returned_at_ms, Some(3000));
+
+        // Wrong version is rejected and leaves the decision unset.
+        assert!(!journal
+            .settle_review(id, ReviewDecision::Include, 5, 3_000, 1_000, "title".into(), true, Some(3_000))
+            .unwrap());
+        assert!(journal.load_review(id).unwrap().unwrap().decision.is_none());
+
+        // First valid decision applies atomically.
+        assert!(journal
+            .settle_review(id, ReviewDecision::Include, 1, 3_000, 1_000, "title".into(), true, Some(3_000))
+            .unwrap());
+        let loaded = journal.load_review(id).unwrap().unwrap();
+        assert_eq!(loaded.decision, Some(ReviewDecision::Include));
+        assert_eq!(loaded.fixed_end_ms, Some(3_000));
+        assert!(loaded.continue_after);
+        assert!(journal.load_pending_review().unwrap().is_none());
+        assert!(journal.has_pending_review().unwrap()); // finish not done yet
+        let seg = journal.get_segment(id).unwrap().unwrap();
+        assert_eq!(seg.ended_at_ms, Some(3_000));
+        assert_eq!(seg.finish_state, FinishState::Pending);
+
+        // Duplicate submission with the next version is ignored.
+        assert!(!journal
+            .settle_review(id, ReviewDecision::Rest, 2, 2_000, 900, "title2".into(), false, None)
+            .unwrap());
+        assert_eq!(
+            journal.load_review(id).unwrap().unwrap().decision,
+            Some(ReviewDecision::Include)
+        );
+
+        journal.mark_review_done(id).unwrap();
+        assert!(!journal.has_pending_review().unwrap());
+        // A settled review no longer blocks new segments.
+        assert!(journal.has_unsettled().unwrap()); // segment finish still pending
+        let mut seg = journal.get_segment(id).unwrap().unwrap();
+        seg.create_state = StepState::Done;
+        seg.relation_state = StepState::Done;
+        seg.finish_state = FinishState::Done;
+        journal.update_segment(&seg).unwrap();
+        assert!(!journal.has_unsettled().unwrap());
+    }
+
+    #[test]
+    fn pending_review_blocks_new_segments_and_draft_does_not_overwrite_decision() {
+        let journal = Journal::open_in_memory().unwrap();
+        let id = Uuid::new_v4();
+        journal.insert_segment(&new_segment(id)).unwrap();
+        journal.save_review_draft(&new_review(id)).unwrap();
+        journal
+            .settle_review(id, ReviewDecision::Rest, 1, 2_000, 1_000, "t".into(), false, None)
+            .unwrap();
+        // Drafting again after a decision must not reset it.
+        journal.save_review_draft(&new_review(id)).unwrap();
+        let loaded = journal.load_review(id).unwrap().unwrap();
+        assert_eq!(loaded.decision, Some(ReviewDecision::Rest));
+        assert_eq!(loaded.fixed_end_ms, Some(2_000));
     }
 
     #[test]

@@ -25,7 +25,7 @@ const PAD: f32 = 20.0;
 
 pub fn dialog_size(state: &AppState) -> (f32, f32) {
     if state.exit_dialog_open {
-        (460.0, 320.0)
+        (460.0, 340.0)
     } else if let Some(conflict) = &state.open_conflict {
         let items = conflict.local_active.is_some() as usize + conflict.records.len();
         let mut height = 220.0 + items as f32 * 72.0;
@@ -62,14 +62,6 @@ fn end_key_remote(session_id: Uuid) -> String {
     format!("remote:{session_id}")
 }
 
-fn red_button_style(disabled: bool) -> u32 {
-    if disabled {
-        theme::SURFACE
-    } else {
-        theme::DANGER
-    }
-}
-
 impl DialogView {
     pub fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
@@ -99,7 +91,7 @@ impl DialogView {
         }
     }
 
-    fn resize_to(&mut self, size: (f32, f32)) {
+    fn resize_to(&mut self, size: (f32, f32), cx: &mut Context<Self>) {
         if (size.0 - self.last_size.0).abs() < 0.5 && (size.1 - self.last_size.1).abs() < 0.5 {
             return;
         }
@@ -111,7 +103,10 @@ impl DialogView {
                 let scale = work.scale.max(0.5);
                 let x = left as f32 / scale;
                 let y = top as f32 / scale;
-                platform::move_resize_window_logical(hwnd, x, y, size.0, size.1, scale);
+                let (width, height) = size;
+                crate::app::schedule_window_op(cx.foreground_executor(), move || {
+                    platform::move_resize_window_logical(hwnd, x, y, width, height, scale);
+                });
             }
         }
         self.last_size = size;
@@ -219,6 +214,7 @@ impl Render for DialogView {
             exit_open,
             exit_hold,
             running,
+            pending_review,
             timer_title,
             timer_elapsed,
             conflict,
@@ -230,6 +226,7 @@ impl Render for DialogView {
                 s.exit_dialog_open,
                 s.exit_hold_enabled,
                 s.timer.is_running(),
+                s.timer.is_away_or_review(),
                 s.timer.parent().map(|p| p.title.clone()),
                 format_hms(s.timer.elapsed_ms(platform::now())),
                 s.open_conflict.clone(),
@@ -238,13 +235,14 @@ impl Render for DialogView {
             )
         };
         let size = dialog_size(self.state.read(cx));
-        self.resize_to(size);
+        self.resize_to(size, cx);
 
         let mut children: Vec<gpui::AnyElement> = Vec::new();
         if exit_open {
             children = self.render_exit(
                 exit_hold,
                 running,
+                pending_review,
                 timer_title,
                 timer_elapsed,
                 cx,
@@ -265,9 +263,7 @@ impl Render for DialogView {
             .flex()
             .flex_col()
             .p(px(PAD))
-            .bg(rgb(theme::ELEVATED_BG))
-            .border_1()
-            .border_color(rgb(theme::BORDER))
+            .bg(rgb(theme::BAR_BG))
             .font_family(theme::FONT_UI)
             .text_size(px(13.0))
             .text_color(rgb(theme::TEXT))
@@ -294,6 +290,7 @@ impl DialogView {
         &self,
         exit_hold: bool,
         running: bool,
+        pending_review: bool,
         timer_title: Option<String>,
         timer_elapsed: String,
         cx: &mut Context<Self>,
@@ -307,6 +304,62 @@ impl DialogView {
                 .child("退出 Focus Widget")
                 .into_any_element(),
         );
+        if pending_review {
+            children.push(
+                div()
+                    .mt(px(10.0))
+                    .text_size(px(13.0))
+                    .line_height(px(19.0))
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child("还有一段离开时间等待确认。可以保存待确认记录并退出，重启后继续处理。")
+                    .into_any_element(),
+            );
+            children.push(
+                div()
+                    .mt(px(8.0))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(theme::INPUT_BG))
+                    .text_size(px(12.0))
+                    .text_color(rgb(theme::TEXT))
+                    .child(format!(
+                        "{} · 已计时 {}",
+                        timer_title.unwrap_or_else(|| "当前任务".into()),
+                        timer_elapsed
+                    ))
+                    .into_any_element(),
+            );
+            children.push(div().flex_1().into_any_element());
+            let save_btn = self.footer_button(
+                "exit-save-pending",
+                "保存待确认记录并退出",
+                false,
+                true,
+                false,
+                cx,
+                |s, cx| s.exit_save_pending_and_quit(cx),
+            );
+            let cancel_btn = self.footer_button(
+                "exit-cancel",
+                "取消",
+                true,
+                false,
+                false,
+                cx,
+                |s, cx| s.cancel_exit_dialog(cx),
+            );
+            children.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(save_btn)
+                    .child(cancel_btn)
+                    .into_any_element(),
+            );
+            return children;
+        }
         children.push(
             div()
                 .mt(px(10.0))
@@ -386,8 +439,9 @@ impl DialogView {
                 div()
                     .mt(px(8.0))
                     .text_size(px(11.0))
+                    .line_height(px(16.0))
                     .text_color(rgb(theme::TEXT_DIM))
-                    .child("保持计时并退出后，重新打开应用会从起点补算经过时间。")
+                    .child("保持计时并退出后，重新打开应用会从起点补算经过时间；退出期间无法检测空闲，离开时间不会被记录。")
                     .into_any_element(),
             );
         }

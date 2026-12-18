@@ -84,8 +84,70 @@ pub struct InstanceConfig {
     pub account_key: Option<String>,
 }
 
+/// Layout of the resident bar. The mode is independent of the timer state.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum WidgetMode {
+    #[default]
+    Mini,
+    Compact,
+}
+
+impl WidgetMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WidgetMode::Mini => "mini",
+            WidgetMode::Compact => "compact",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "compact" => WidgetMode::Compact,
+            _ => WidgetMode::Mini,
+        }
+    }
+}
+
+/// Idle detection preferences ("计时 → 空闲检测").
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IdlePrefs {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_idle_threshold")]
+    pub threshold_minutes: u32,
+    #[serde(default = "default_true")]
+    pub pause_on_lock: bool,
+    #[serde(default = "default_true")]
+    pub pause_on_sleep: bool,
+}
+
+impl Default for IdlePrefs {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            threshold_minutes: 5,
+            pause_on_lock: true,
+            pause_on_sleep: true,
+        }
+    }
+}
+
+impl IdlePrefs {
+    pub const THRESHOLD_OPTIONS: [u32; 6] = [1, 3, 5, 10, 15, 30];
+
+    pub fn threshold_ms(&self) -> u64 {
+        u64::from(self.threshold_minutes.max(1)) * 60_000
+    }
+}
+
+fn default_idle_threshold() -> u32 {
+    5
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct WindowPrefs {
+    #[serde(default)]
+    pub mode: WidgetMode,
     #[serde(default = "default_true")]
     pub always_on_top: bool,
     #[serde(default = "default_true")]
@@ -103,6 +165,7 @@ pub struct WindowPrefs {
 impl Default for WindowPrefs {
     fn default() -> Self {
         Self {
+            mode: WidgetMode::Mini,
             always_on_top: true,
             remember_position: true,
             x: None,
@@ -123,6 +186,8 @@ pub struct AppConfig {
     pub instances: BTreeMap<String, InstanceConfig>,
     #[serde(default)]
     pub window: WindowPrefs,
+    #[serde(default)]
+    pub idle: IdlePrefs,
 }
 
 impl Default for AppConfig {
@@ -133,6 +198,7 @@ impl Default for AppConfig {
             active_instance: None,
             instances: BTreeMap::new(),
             window: WindowPrefs::default(),
+            idle: IdlePrefs::default(),
         }
     }
 }
@@ -145,6 +211,9 @@ impl AppConfig {
         }
         if self.version == 0 {
             self.version = CONFIG_VERSION;
+        }
+        if self.idle.threshold_minutes == 0 {
+            self.idle.threshold_minutes = 5;
         }
         for instance in self.instances.values_mut() {
             if instance.owner_id.trim().is_empty() {
@@ -307,8 +376,51 @@ mod tests {
         assert!(!cfg.local_uuid.is_empty());
         assert!(cfg.window.always_on_top);
         assert!(cfg.window.remember_position);
+        assert_eq!(cfg.window.mode, WidgetMode::Mini);
+        assert!(cfg.idle.enabled);
+        assert_eq!(cfg.idle.threshold_minutes, 5);
+        assert!(cfg.idle.pause_on_lock);
+        assert!(cfg.idle.pause_on_sleep);
         assert!(SearchScope::default().all);
         assert!(cfg.active_instance.is_none());
+    }
+
+    #[test]
+    fn old_config_without_mode_or_idle_uses_defaults() {
+        let dir = temp_dir();
+        let path = dir.join("config.toml");
+        fs::write(
+            &path,
+            "version = 1\nlocal_uuid = \"local-x\"\n\n[window]\nalways_on_top = false\n",
+        )
+        .unwrap();
+        let cfg = AppConfig::load(&path).unwrap();
+        assert_eq!(cfg.window.mode, WidgetMode::Mini);
+        assert!(!cfg.window.always_on_top);
+        assert!(cfg.idle.enabled);
+        assert_eq!(cfg.idle.threshold_minutes, 5);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mode_and_idle_round_trip() {
+        let dir = temp_dir();
+        let path = dir.join("config.toml");
+        let mut cfg = AppConfig::default();
+        cfg.window.mode = WidgetMode::Compact;
+        cfg.idle = IdlePrefs {
+            enabled: false,
+            threshold_minutes: 15,
+            pause_on_lock: false,
+            pause_on_sleep: true,
+        };
+        cfg.save_atomic(&path).unwrap();
+        let loaded = AppConfig::load(&path).unwrap();
+        assert_eq!(loaded.window.mode, WidgetMode::Compact);
+        assert_eq!(loaded.idle.threshold_minutes, 15);
+        assert!(!loaded.idle.enabled);
+        assert!(!loaded.idle.pause_on_lock);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

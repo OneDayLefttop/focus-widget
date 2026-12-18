@@ -6,7 +6,7 @@ use gpui::{
     px, rgb,
 };
 
-use crate::app::{AppState, AppStateGlobal};
+use crate::app::AppState;
 use crate::platform;
 use crate::ui::icons;
 use crate::ui::text_input::TextInput;
@@ -236,9 +236,7 @@ impl Render for MenuView {
             .flex()
             .flex_col()
             .py(px(PADDING_Y))
-            .bg(rgb(theme::ELEVATED_BG))
-            .border_1()
-            .border_color(rgb(theme::BORDER))
+            .bg(rgb(theme::BAR_BG))
             .font_family(theme::FONT_UI)
             .key_context("Menu")
             .track_focus(&self.focus_handle)

@@ -983,6 +983,29 @@ pub fn format_hm(ms: u64) -> String {
     format!("{hours:02}:{minutes:02}")
 }
 
+/// Compact bar format that adapts to the elapsed duration:
+/// * under 1 hour: `MM:SS`
+/// * 1 hour to under 24 hours: `HH:MM`
+/// * 24 hours or more: `{days}d:{hours:02}`
+///
+/// Seconds are always truncated, never rounded.
+pub fn format_compact(ms: u64) -> String {
+    let total_seconds = ms / 1000;
+    let total_minutes = total_seconds / 60;
+    let seconds = total_seconds % 60;
+    let total_hours = total_seconds / 3600;
+    if total_seconds < 3600 {
+        format!("{total_minutes:02}:{seconds:02}")
+    } else if total_hours < 24 {
+        let minutes = total_minutes % 60;
+        format!("{total_hours:02}:{minutes:02}")
+    } else {
+        let days = total_hours / 24;
+        let hours = total_hours % 24;
+        format!("{days}d:{hours:02}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1380,6 +1403,23 @@ mod tests {
         assert_eq!(format_hm(30 * 60_000 + 18_000), "00:30");
         assert_eq!(format_hm(59 * 60_000 + 59_999), "00:59");
         assert_eq!(format_hm(100 * 3_600_000 + 61_000), "100:01");
+    }
+
+    #[test]
+    fn format_compact_switches_units_by_duration() {
+        // under one hour -> MM:SS
+        assert_eq!(format_compact(0), "00:00");
+        assert_eq!(format_compact(30_000), "00:30");
+        assert_eq!(format_compact(30 * 60_000 + 18_000), "30:18");
+        assert_eq!(format_compact(59 * 60_000 + 59_999), "59:59");
+        // one hour to under 24 hours -> HH:MM
+        assert_eq!(format_compact(3_600_000), "01:00");
+        assert_eq!(format_compact(3_600_000 + 59_999), "01:00");
+        assert_eq!(format_compact(23 * 3_600_000 + 59 * 60_000), "23:59");
+        // 24 hours and above -> {days}d:{hours}
+        assert_eq!(format_compact(24 * 3_600_000), "1d:00");
+        assert_eq!(format_compact(24 * 3_600_000 + 5 * 3_600_000 + 59 * 60_000), "1d:05");
+        assert_eq!(format_compact(72 * 3_600_000 + 3_600_000), "3d:01");
     }
 
     #[test]

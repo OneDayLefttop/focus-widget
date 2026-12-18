@@ -38,7 +38,7 @@ use crate::ui::menu::{MenuAction, MenuView};
 use crate::ui::picker::PickerView;
 use crate::ui::settings::{SettingsDraft, SettingsView};
 use crate::ui::text_input::TextInput;
-use crate::ui::tooltip::{TooltipView, tooltip_size};
+use crate::ui::tooltip::{TooltipView, fallback_tooltip_size, tooltip_size};
 
 /// Dimensions are multiples of 4 logical pixels so that common Windows DPI
 /// scale factors (100/125/150/175/200%) produce whole-pixel window sizes.
@@ -349,6 +349,7 @@ pub struct AppState {
     pub picker_hwnd: Option<isize>,
     pub tooltip_view: Option<Entity<TooltipView>>,
     pub tooltip_show_generation: u64,
+    pub tooltip_visible: bool,
     pub manual_review: bool,
     pub session_locked: bool,
     pub session_suspended: bool,
@@ -528,6 +529,7 @@ impl AppState {
             picker_hwnd: None,
             tooltip_view: None,
             tooltip_show_generation: 0,
+            tooltip_visible: false,
             manual_review,
             session_locked: false,
             session_suspended: false,
@@ -606,6 +608,7 @@ impl AppState {
                     .update(cx, |state, cx| {
                         state.sample_idle(cx);
                         state.poll_review_foreground(cx);
+                        state.poll_tooltip(cx);
                     })
                     .is_ok();
                 if !alive {
@@ -617,7 +620,9 @@ impl AppState {
     }
 
     fn idle_sample_delay(&self) -> std::time::Duration {
-        if self.review_open {
+        if self.tooltip_visible {
+            std::time::Duration::from_millis(100)
+        } else if self.review_open {
             std::time::Duration::from_millis(400)
         } else if self.timer.is_away() {
             std::time::Duration::from_secs(2)
@@ -1472,7 +1477,18 @@ impl AppState {
         let Some(bar_hwnd) = self.windows.bar_hwnd else {
             return;
         };
-        let (width, height) = tooltip_size(&lines);
+        let (width, height) = self
+            .windows
+            .bar
+            .and_then(|handle| {
+                handle
+                    .update(cx, |_, window, _| {
+                        tooltip_size(&lines, window.text_system().as_ref())
+                    })
+                    .ok()
+            })
+            .unwrap_or_else(|| fallback_tooltip_size(&lines));
+        self.tooltip_visible = true;
         let placement = platform::place_popup_at_local_point(
             bar_hwnd,
             local_x + 12.0,
@@ -1534,10 +1550,25 @@ impl AppState {
 
     pub fn hide_tooltip(&mut self, cx: &mut Context<AppState>) {
         self.tooltip_show_generation = self.tooltip_show_generation.wrapping_add(1);
+        self.tooltip_visible = false;
         if let Some(hwnd) = self.windows.tooltip_hwnd {
             schedule_window_op(cx.foreground_executor(), move || {
                 platform::show_window_no_activate(hwnd, false);
             });
+        }
+    }
+
+    /// Hide the tooltip once the pointer leaves the bar's client area. GPUI's
+    /// hover callbacks do not always fire when the cursor leaves the window
+    /// directly, so the idle sampler checks the real cursor position.
+    fn poll_tooltip(&mut self, cx: &mut Context<AppState>) {
+        if !self.tooltip_visible {
+            return;
+        }
+        if let Some(bar_hwnd) = self.windows.bar_hwnd {
+            if !platform::cursor_in_client(bar_hwnd) {
+                self.hide_tooltip(cx);
+            }
         }
     }
 

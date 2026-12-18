@@ -12,7 +12,7 @@ use gpui::{
 };
 
 use crate::app::{AppState, BAR_HEIGHT};
-use crate::domain::timer::{SyncState, format_hm, format_hms};
+use crate::domain::timer::{SyncState, format_compact, format_hms};
 use crate::platform;
 use crate::storage::config::WidgetMode;
 use crate::ui::icons;
@@ -97,8 +97,17 @@ impl BarView {
                             Duration::from_secs(1)
                         } else if mode == WidgetMode::Compact {
                             let elapsed = state.timer.elapsed_ms(platform::now());
-                            let remaining = 60_000 - (elapsed % 60_000);
-                            Duration::from_millis(remaining.clamp(250, 60_000))
+                            // Compact switches units: seconds below 1h, minutes
+                            // below 24h, hours afterwards.
+                            let boundary = if elapsed < 3_600_000 {
+                                1_000
+                            } else if elapsed < 86_400_000 {
+                                60_000
+                            } else {
+                                3_600_000
+                            };
+                            let remaining = boundary - (elapsed % boundary);
+                            Duration::from_millis(remaining.clamp(100, boundary))
                         } else {
                             Duration::from_secs(1)
                         }
@@ -181,7 +190,7 @@ impl Render for BarView {
 
         let elapsed = state.timer.elapsed_ms(now);
         let time_text = if mode == WidgetMode::Compact {
-            format_hm(elapsed)
+            format_compact(elapsed)
         } else {
             format_hms(elapsed)
         };

@@ -11,5 +11,6 @@ pub use session::{
 };
 pub use timer::{
     Action, ActiveSegment, AwayReason, ClockNotice, Now, ReviewDecision, ReviewInfo, Step,
-    SyncState, TaskRef, Timer, TimerEffect, TimerSnapshot, TimerState, format_hm, format_hms,
+    SyncState, TaskRef, Timer, TimerEffect, TimerSnapshot, TimerState, format_compact, format_hm,
+    format_hms,
 };

@@ -339,6 +339,23 @@ pub fn show_window_no_activate(raw_hwnd: isize, show: bool) {
     }
 }
 
+/// True when the mouse cursor is inside the client area of the window.
+#[cfg(windows)]
+pub fn cursor_in_client(raw_hwnd: isize) -> bool {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let Some((left, top, width, height)) = client_rect_on_screen(raw_hwnd) else {
+        return false;
+    };
+    let mut point = POINT { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut point) }.is_err() {
+        return false;
+    }
+    let x = point.x - left;
+    let y = point.y - top;
+    x >= 0 && y >= 0 && x < width && y < height
+}
+
 /// Raw HWND of the current foreground window, or None when unavailable.
 #[cfg(windows)]
 pub fn foreground_window() -> Option<isize> {
@@ -557,6 +574,10 @@ pub fn place_review_card(
 }
 #[cfg(not(windows))]
 pub fn show_window_no_activate(_raw_hwnd: isize, _show: bool) {}
+#[cfg(not(windows))]
+pub fn cursor_in_client(_raw_hwnd: isize) -> bool {
+    false
+}
 #[cfg(not(windows))]
 pub fn foreground_window() -> Option<isize> {
     None

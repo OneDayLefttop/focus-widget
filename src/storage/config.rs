@@ -144,6 +144,40 @@ fn default_idle_threshold() -> u32 {
     5
 }
 
+/// Color theme preference. `System` follows the Windows app theme.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ThemeMode::System => "system",
+            ThemeMode::Light => "light",
+            ThemeMode::Dark => "dark",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemeMode::System => "跟随系统",
+            ThemeMode::Light => "浅色",
+            ThemeMode::Dark => "深色",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppearancePrefs {
+    #[serde(default)]
+    pub theme: ThemeMode,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct WindowPrefs {
     #[serde(default)]
@@ -188,6 +222,8 @@ pub struct AppConfig {
     pub window: WindowPrefs,
     #[serde(default)]
     pub idle: IdlePrefs,
+    #[serde(default)]
+    pub appearance: AppearancePrefs,
 }
 
 impl Default for AppConfig {
@@ -199,6 +235,7 @@ impl Default for AppConfig {
             instances: BTreeMap::new(),
             window: WindowPrefs::default(),
             idle: IdlePrefs::default(),
+            appearance: AppearancePrefs::default(),
         }
     }
 }
@@ -399,6 +436,25 @@ mod tests {
         assert!(!cfg.window.always_on_top);
         assert!(cfg.idle.enabled);
         assert_eq!(cfg.idle.threshold_minutes, 5);
+        assert_eq!(cfg.appearance.theme, ThemeMode::System);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn appearance_theme_round_trip() {
+        let dir = temp_dir();
+        let path = dir.join("config.toml");
+        let mut cfg = AppConfig::default();
+        cfg.appearance.theme = ThemeMode::Light;
+        cfg.save_atomic(&path).unwrap();
+        let loaded = AppConfig::load(&path).unwrap();
+        assert_eq!(loaded.appearance.theme, ThemeMode::Light);
+        cfg.appearance.theme = ThemeMode::Dark;
+        cfg.save_atomic(&path).unwrap();
+        assert_eq!(
+            AppConfig::load(&path).unwrap().appearance.theme,
+            ThemeMode::Dark
+        );
         let _ = fs::remove_dir_all(dir);
     }
 

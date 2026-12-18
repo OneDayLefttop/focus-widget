@@ -4,9 +4,12 @@
 //! configuration. Saving requires a fresh, successful read-only connection
 //! test for the exact URL/token currently in the form.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui::{
-    AppContext, Context, Entity, FocusHandle, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseUpEvent, Render, Window, div, prelude::*, px, rgb,
+    AppContext, Bounds, Context, Entity, FocusHandle, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseUpEvent, Pixels, Render, Window, canvas, div, prelude::*, px, rgb,
 };
 
 use crate::api::client::{
@@ -14,7 +17,7 @@ use crate::api::client::{
 };
 use crate::app::AppState;
 use crate::secret::SecretString;
-use crate::storage::config::{IdlePrefs, SearchScope};
+use crate::storage::config::{IdlePrefs, SearchScope, ThemeMode};
 use crate::ui::icons;
 use crate::ui::menu::{MenuAction, menu_height};
 use crate::ui::text_input::{TextInput, TextInputEvent};
@@ -33,6 +36,7 @@ pub struct SettingsDraft {
     pub idle_threshold_minutes: u32,
     pub pause_on_lock: bool,
     pub pause_on_sleep: bool,
+    pub theme: ThemeMode,
 }
 
 impl Default for SettingsDraft {
@@ -49,6 +53,7 @@ impl Default for SettingsDraft {
             idle_threshold_minutes: 5,
             pause_on_lock: true,
             pause_on_sleep: true,
+            theme: ThemeMode::System,
         }
     }
 }
@@ -73,6 +78,9 @@ pub struct SettingsView {
     test: Option<TestRun>,
     error: Option<String>,
     confirm_clear: bool,
+    /// Last rendered bounds of the search-scope combo box, used to anchor its
+    /// dropdown window to the control instead of to the mouse position.
+    scope_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
 fn lookup_saved_token(
@@ -132,7 +140,7 @@ fn field_label(text: &str) -> impl IntoElement {
     div()
         .text_size(px(12.0))
         .line_height(px(16.0))
-        .text_color(rgb(theme::TEXT_MUTED))
+        .text_color(rgb(theme::text_muted()))
         .child(text.to_string())
 }
 
@@ -161,6 +169,7 @@ impl SettingsView {
                 idle_threshold_minutes: s.config.idle.threshold_minutes,
                 pause_on_lock: s.config.idle.pause_on_lock,
                 pause_on_sleep: s.config.idle.pause_on_sleep,
+                theme: s.config.appearance.theme,
             };
             let saved = lookup_saved_token(s, &draft.url, draft.allow_loopback_http);
             (draft, saved)
@@ -206,6 +215,7 @@ impl SettingsView {
             test: None,
             error: None,
             confirm_clear: false,
+            scope_bounds: Rc::new(Cell::new(None)),
         }
     }
 
@@ -303,6 +313,11 @@ impl SettingsView {
             .unwrap_or(0);
         let next = options[(current + 1) % options.len()];
         self.draft.idle_threshold_minutes = next;
+        cx.notify();
+    }
+
+    fn set_theme(&mut self, theme: ThemeMode, cx: &mut Context<Self>) {
+        self.draft.theme = theme;
         cx.notify();
     }
 
@@ -444,11 +459,23 @@ impl SettingsView {
         let height = menu_height(&items);
         let owner = window.window_handle();
         let hwnd = crate::platform::hwnd_of(window);
-        // The scope combo sits at a fixed spot in the settings form.
+        // Anchor under the combo's rendered bounds so the dropdown follows
+        // the control when the form scrolls and never depends on where inside
+        // the control the mouse was clicked.
+        let (anchor_x, anchor_y) = self
+            .scope_bounds
+            .get()
+            .map(|bounds| {
+                (
+                    f32::from(bounds.origin.x),
+                    f32::from(bounds.origin.y) + f32::from(bounds.size.height) + 4.0,
+                )
+            })
+            .unwrap_or((20.0, 160.0));
         let placement = hwnd.and_then(|hwnd| {
-            crate::platform::place_popup_at_local_point(hwnd, 20.0, 412.0, width, height)
+            crate::platform::place_popup_at_local_point(hwnd, anchor_x, anchor_y, width, height)
         });
-        let (x, y) = placement.map(|p| (p.x, p.y)).unwrap_or((200.0, 400.0));
+        let (x, y) = placement.map(|p| (p.x, p.y)).unwrap_or((anchor_x, anchor_y));
         let _ = state_entity.update(cx, |s, cx| {
             s.open_menu_window(items, Some(owner), x, y, width, height, cx)
         });
@@ -462,14 +489,14 @@ impl SettingsView {
             if !self.test_matches(run) {
                 return (
                     "配置已修改，请重新测试连接。".into(),
-                    theme::WARN,
+                    theme::warn(),
                     None,
                     false,
                 );
             }
             if let Some(report) = state.connection_results.get(&run.request_id) {
                 let ok = report.is_success();
-                let color = if ok { theme::ACCENT } else { theme::DANGER };
+                let color = if ok { theme::accent() } else { theme::danger() };
                 let detail = if ok {
                     Some("读取通过不代表 Token 具有写入权限。".into())
                 } else {
@@ -477,11 +504,11 @@ impl SettingsView {
                 };
                 return (report.summary(), color, detail, ok);
             }
-            return ("正在测试连接…".into(), theme::TEXT_MUTED, None, false);
+            return ("正在测试连接…".into(), theme::text_muted(), None, false);
         }
         (
             "保存前需要先测试连接。".into(),
-            theme::TEXT_DIM,
+            theme::text_dim(),
             None,
             false,
         )
@@ -497,6 +524,24 @@ impl SettingsView {
             let report = self.fresh_report(s).cloned();
             (report, result.3)
         };
+        let prefs_only = {
+            let s = state.read(cx);
+            s.can_save_local_preferences(&draft)
+        };
+        if prefs_only {
+            let result = state.update(cx, |s, cx| s.save_local_preferences(&draft, cx));
+            match result {
+                Ok(()) => {
+                    let _ = state.update(cx, |s, cx| s.on_settings_closed(cx));
+                    window.remove_window();
+                }
+                Err(err) => {
+                    self.error = Some(err);
+                    cx.notify();
+                }
+            }
+            return;
+        }
         let Some(report) = report else {
             self.error = Some("请先点击“测试连接”，待连接通过后再保存。".into());
             cx.notify();
@@ -546,9 +591,9 @@ impl Render for SettingsView {
             "凭据保存在 Windows 凭据管理器中".to_string()
         };
         let saved_hint_color = if self.draft.clear_saved_token {
-            theme::WARN
+            theme::warn()
         } else {
-            theme::TEXT_DIM
+            theme::text_dim()
         };
 
         // The settings page keeps the system title bar, so no custom header.
@@ -561,15 +606,15 @@ impl Render for SettingsView {
             .flex()
             .items_center()
             .rounded(px(8.0))
-            .bg(rgb(theme::INPUT_BG))
+            .bg(rgb(theme::input_bg()))
             .border_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.0))
                     .text_size(px(14.0))
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::text()))
                     .child(self.url_input.clone()),
             );
 
@@ -594,22 +639,22 @@ impl Render for SettingsView {
                     .rounded(px(3.0))
                     .border_1()
                     .border_color(rgb(if self.draft.allow_loopback_http {
-                        theme::ACCENT
+                        theme::accent()
                     } else {
-                        theme::BORDER
+                        theme::border()
                     }))
                     .bg(rgb(if self.draft.allow_loopback_http {
-                        theme::ACCENT
+                        theme::accent()
                     } else {
-                        theme::INPUT_BG
+                        theme::input_bg()
                     }))
                     .children(self.draft.allow_loopback_http.then(|| {
-                        icons::icon(icons::CHECK, 12.0, theme::ON_ACCENT)
+                        icons::icon(icons::CHECK, 12.0, theme::on_accent())
                     })),
             )
             .child(helper_text(
                 "允许本机回环 HTTP（仅 localhost、127.0.0.1、::1，开发用途）",
-                theme::TEXT_MUTED,
+                theme::text_muted(),
             ));
 
         let url_block = div()
@@ -620,7 +665,7 @@ impl Render for SettingsView {
             .child(url_field)
             .child(helper_text(
                 "可填写站点地址或完整 API v2 地址，应用会自动补全 /api/v2。",
-                theme::TEXT_DIM,
+                theme::text_dim(),
             ))
             .child(allow_http_row);
 
@@ -635,7 +680,7 @@ impl Render for SettingsView {
             .rounded(px(6.0))
             .cursor_pointer()
             .aria_label("按住预览令牌")
-            .child(icons::icon(icons::EYE, 16.0, theme::TEXT_MUTED))
+            .child(icons::icon(icons::EYE, 16.0, theme::text_muted()))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseDownEvent, _window, cx| {
@@ -667,15 +712,15 @@ impl Render for SettingsView {
             .items_center()
             .gap(px(4.0))
             .rounded(px(8.0))
-            .bg(rgb(theme::INPUT_BG))
+            .bg(rgb(theme::input_bg()))
             .border_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.0))
                     .text_size(px(14.0))
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::text()))
                     .child(self.token_input.clone()),
             )
             .child(reveal_button);
@@ -702,8 +747,8 @@ impl Render for SettingsView {
                             .rounded(px(4.0))
                             .cursor_pointer()
                             .text_size(px(11.0))
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .hover(|s| s.bg(rgb(theme::SURFACE)))
+                            .text_color(rgb(theme::text_muted()))
+                            .hover(|s| s.bg(rgb(theme::surface())))
                             .child("取消")
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -721,8 +766,8 @@ impl Render for SettingsView {
                             .rounded(px(4.0))
                             .cursor_pointer()
                             .text_size(px(11.0))
-                            .text_color(rgb(theme::DANGER))
-                            .hover(|s| s.bg(rgb(theme::SURFACE)))
+                            .text_color(rgb(theme::danger()))
+                            .hover(|s| s.bg(rgb(theme::surface())))
                             .child("确认清除")
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -740,8 +785,8 @@ impl Render for SettingsView {
                     .rounded(px(4.0))
                     .cursor_pointer()
                     .text_size(px(11.0))
-                    .text_color(rgb(theme::TEXT_MUTED))
-                    .hover(|s| s.bg(rgb(theme::SURFACE)))
+                    .text_color(rgb(theme::text_muted()))
+                    .hover(|s| s.bg(rgb(theme::surface())))
                     .child("清除已保存的令牌…")
                     .on_mouse_down(
                         MouseButton::Left,
@@ -773,11 +818,11 @@ impl Render for SettingsView {
             .items_center()
             .justify_center()
             .rounded(px(8.0))
-            .bg(rgb(if pending { theme::SURFACE } else { theme::SURFACE }))
-            .hover(|s| s.bg(rgb(theme::SURFACE_HOVER)))
+            .bg(rgb(if pending { theme::surface() } else { theme::surface() }))
+            .hover(|s| s.bg(rgb(theme::surface_hover())))
             .cursor_pointer()
             .text_size(px(13.0))
-            .text_color(rgb(if pending { theme::TEXT_DIM } else { theme::TEXT }))
+            .text_color(rgb(if pending { theme::text_dim() } else { theme::text() }))
             .child(if pending { "测试中…" } else { "测试连接" })
             .on_mouse_down(
                 MouseButton::Left,
@@ -798,7 +843,7 @@ impl Render for SettingsView {
                     .child(report_text),
             );
         if let Some(detail) = report_detail {
-            connection_left = connection_left.child(helper_text(detail, theme::TEXT_DIM));
+            connection_left = connection_left.child(helper_text(detail, theme::text_dim()));
         }
 
         let connection_row = div()
@@ -810,31 +855,51 @@ impl Render for SettingsView {
             .child(test_button);
 
         // ---- search scope ----------------------------------------------
+        let scope_bounds = self.scope_bounds.clone();
         let scope_combo = div()
             .id("scope-combo")
+            .relative()
             .h(px(36.0))
             .w_full()
-            .px(px(10.0))
-            .flex()
-            .items_center()
             .rounded(px(8.0))
-            .bg(rgb(theme::INPUT_BG))
+            .bg(rgb(theme::input_bg()))
             .border_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .cursor_pointer()
-            .hover(|s| s.border_color(rgb(theme::ACCENT)))
+            .hover(|s| s.border_color(rgb(theme::accent())))
+            .child(
+                canvas(
+                    move |bounds, _window, _cx| {
+                        scope_bounds.set(Some(bounds));
+                    },
+                    |_bounds, _state, _window, _cx| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
             .child(
                 div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .text_size(px(14.0))
-                    .text_color(rgb(theme::TEXT))
-                    .child(scope_summary(&self.draft.scope)),
+                    .size_full()
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(14.0))
+                            .text_color(rgb(theme::text()))
+                            .child(scope_summary(&self.draft.scope)),
+                    )
+                    .child(icons::icon(icons::CHEVRON_DOWN, 16.0, theme::text_muted())),
             )
-            .child(icons::icon(icons::CHEVRON_DOWN, 16.0, theme::TEXT_MUTED))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseDownEvent, window, cx| this.open_scope_menu(window, cx)),
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    this.open_scope_menu(window, cx);
+                }),
             );
 
         let scope_block = div()
@@ -850,7 +915,7 @@ impl Render for SettingsView {
                 .size(px(16.0))
                 .flex_none()
                 .rounded(px(8.0))
-                .bg(rgb(if checked { theme::ON_ACCENT } else { theme::TEXT_MUTED }));
+                .bg(rgb(if checked { theme::on_accent() } else { theme::text_muted() }));
             let track = div()
                 .w(px(38.0))
                 .h(px(22.0))
@@ -859,7 +924,7 @@ impl Render for SettingsView {
                 .flex()
                 .items_center()
                 .rounded(px(11.0))
-                .bg(rgb(if checked { theme::ACCENT } else { theme::SURFACE }));
+                .bg(rgb(if checked { theme::accent() } else { theme::surface() }));
             if checked {
                 track.child(div().flex_1()).child(knob)
             } else {
@@ -877,7 +942,7 @@ impl Render for SettingsView {
             .child(
                 div()
                     .text_size(px(13.0))
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::text()))
                     .child("始终置顶"),
             )
             .child(toggle_switch(self.draft.always_on_top))
@@ -898,7 +963,7 @@ impl Render for SettingsView {
             .child(
                 div()
                     .text_size(px(13.0))
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::text()))
                     .child("记住上次窗口位置"),
             )
             .child(toggle_switch(self.draft.remember_position))
@@ -920,7 +985,7 @@ impl Render for SettingsView {
             .child(
                 div()
                     .text_size(px(13.0))
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::text()))
                     .child("启用空闲检测"),
             )
             .child(toggle_switch(self.draft.idle_enabled))
@@ -941,7 +1006,7 @@ impl Render for SettingsView {
             .child(
                 div()
                     .text_size(px(13.0))
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::text()))
                     .child("空闲阈值"),
             )
             .child(
@@ -950,9 +1015,9 @@ impl Render for SettingsView {
                     .items_center()
                     .gap(px(6.0))
                     .text_size(px(13.0))
-                    .text_color(rgb(theme::ACCENT))
+                    .text_color(rgb(theme::accent()))
                     .child(format!("{} 分钟", self.draft.idle_threshold_minutes))
-                    .child(icons::icon(icons::CHEVRON_DOWN, 14.0, theme::TEXT_MUTED)),
+                    .child(icons::icon(icons::CHEVRON_DOWN, 14.0, theme::text_muted())),
             )
             .on_mouse_down(
                 MouseButton::Left,
@@ -971,7 +1036,7 @@ impl Render for SettingsView {
             .child(
                 div()
                     .text_size(px(13.0))
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::text()))
                     .child("锁屏时立即暂停"),
             )
             .child(toggle_switch(self.draft.pause_on_lock))
@@ -992,7 +1057,7 @@ impl Render for SettingsView {
             .child(
                 div()
                     .text_size(px(13.0))
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::text()))
                     .child("休眠时立即暂停"),
             )
             .child(toggle_switch(self.draft.pause_on_sleep))
@@ -1014,7 +1079,70 @@ impl Render for SettingsView {
             .child(pause_sleep_row)
             .child(helper_text(
                 "默认每 10 秒采样，离开后每 2 秒检查返回。常驻条退出后无法检测空闲。",
-                theme::TEXT_DIM,
+                theme::text_dim(),
+            ));
+
+        // ---- appearance ------------------------------------------------
+        let theme_options = [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark];
+        let theme_buttons = theme_options
+            .iter()
+            .enumerate()
+            .map(|(index, mode)| {
+                let mode = *mode;
+                let selected = self.draft.theme == mode;
+                let bg = if selected {
+                    theme::accent()
+                } else {
+                    theme::surface()
+                };
+                let fg = if selected {
+                    theme::on_accent()
+                } else {
+                    theme::text()
+                };
+                div()
+                    .id(("theme-option", index))
+                    .h(px(32.0))
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(8.0))
+                    .bg(rgb(bg))
+                    .cursor_pointer()
+                    .text_size(px(13.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(fg))
+                    .hover(move |style| {
+                        if selected {
+                            style
+                        } else {
+                            style.bg(rgb(theme::surface_hover()))
+                        }
+                    })
+                    .child(mode.label())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+                            this.set_theme(mode, cx);
+                        }),
+                    )
+            });
+        let appearance_row = div()
+            .id("theme-selector")
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .children(theme_buttons);
+        let appearance_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .child(field_label("外观"))
+            .child(appearance_row)
+            .child(helper_text(
+                "跟随系统时使用 Windows 应用主题；仅切换配色，不改变布局。",
+                theme::text_dim(),
             ));
 
         // ---- footer -----------------------------------------------------
@@ -1026,11 +1154,11 @@ impl Render for SettingsView {
             .items_center()
             .justify_center()
             .rounded(px(8.0))
-            .bg(rgb(theme::SURFACE))
-            .hover(|s| s.bg(rgb(theme::SURFACE_HOVER)))
+            .bg(rgb(theme::surface()))
+            .hover(|s| s.bg(rgb(theme::surface_hover())))
             .cursor_pointer()
             .text_size(px(13.0))
-            .text_color(rgb(theme::TEXT))
+            .text_color(rgb(theme::text()))
             .child("取消")
             .on_mouse_down(
                 MouseButton::Left,
@@ -1047,12 +1175,12 @@ impl Render for SettingsView {
             .items_center()
             .justify_center()
             .rounded(px(8.0))
-            .bg(rgb(theme::ACCENT))
-            .hover(|s| s.bg(rgb(theme::ACCENT_HOVER)))
+            .bg(rgb(theme::accent()))
+            .hover(|s| s.bg(rgb(theme::accent_hover())))
             .cursor_pointer()
             .text_size(px(13.0))
             .font_weight(gpui::FontWeight::MEDIUM)
-            .text_color(rgb(theme::ON_ACCENT))
+            .text_color(rgb(theme::on_accent()))
             .child("保存设置")
             .on_mouse_down(
                 MouseButton::Left,
@@ -1073,7 +1201,7 @@ impl Render for SettingsView {
             .child(url_block)
             .child(token_block)
             .child(connection_row)
-            .child(div().h(px(1.0)).w_full().bg(rgb(theme::BORDER)))
+            .child(div().h(px(1.0)).w_full().bg(rgb(theme::border())))
             .child(scope_block)
             .child(
                 div()
@@ -1082,14 +1210,16 @@ impl Render for SettingsView {
                     .child(topmost_row)
                     .child(remember_row),
             )
-            .child(div().h(px(1.0)).w_full().bg(rgb(theme::BORDER)))
-            .child(idle_section);
+            .child(div().h(px(1.0)).w_full().bg(rgb(theme::border())))
+            .child(idle_section)
+            .child(div().h(px(1.0)).w_full().bg(rgb(theme::border())))
+            .child(appearance_section);
         if let Some(error) = &self.error {
             body = body.child(
                 div()
                     .text_size(px(12.0))
                     .line_height(px(16.0))
-                    .text_color(rgb(theme::DANGER))
+                    .text_color(rgb(theme::danger()))
                     .child(error.clone()),
             );
         }
@@ -1110,10 +1240,10 @@ impl Render for SettingsView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(theme::BAR_BG))
+            .bg(rgb(theme::bar_bg()))
             .font_family(theme::FONT_UI)
             .text_size(px(14.0))
-            .text_color(rgb(theme::TEXT))
+            .text_color(rgb(theme::text()))
             .key_context("Settings")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))

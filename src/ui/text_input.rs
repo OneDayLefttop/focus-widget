@@ -93,7 +93,7 @@ impl TextInput {
             is_selecting: false,
             masked,
             reveal: false,
-            placeholder_color: theme::TEXT_DIM,
+            placeholder_color: theme::text_dim(),
         }
     }
 
@@ -783,7 +783,7 @@ impl Element for TextElement {
                         point(bounds.left(), bounds.top()),
                         size(px(2.), bounds.bottom() - bounds.top()),
                     ),
-                    rgb(theme::ACCENT),
+                    rgb(theme::accent()),
                 )),
             )
         } else if selected_range.is_empty() {
@@ -794,7 +794,7 @@ impl Element for TextElement {
                         point(bounds.left() + cursor_pos, bounds.top()),
                         size(px(2.), bounds.bottom() - bounds.top()),
                     ),
-                    rgb(theme::ACCENT),
+                    rgb(theme::accent()),
                 )),
             )
         } else {

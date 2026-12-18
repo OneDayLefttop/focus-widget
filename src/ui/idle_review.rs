@@ -185,7 +185,7 @@ impl Render for ReviewView {
         let Some(info) = review else {
             return div()
                 .size_full()
-                .bg(rgb(theme::BAR_BG))
+                .bg(rgb(theme::bar_bg()))
                 .into_any_element();
         };
         let returned = info.returned_at_ms.unwrap_or(info.away_start_ms);
@@ -200,8 +200,8 @@ impl Render for ReviewView {
             .items_center()
             .justify_center()
             .rounded(px(10.0))
-            .bg(rgb(theme::SURFACE))
-            .child(icons::icon(icons::CLOCK, 22.0, theme::WARN));
+            .bg(rgb(theme::warn_surface()))
+            .child(icons::icon(icons::CLOCK, 22.0, theme::warn()));
 
         let close_button = div()
             .id("review-close")
@@ -212,10 +212,10 @@ impl Render for ReviewView {
             .justify_center()
             .rounded(px(6.0))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(theme::SURFACE)))
+            .hover(|style| style.bg(rgb(theme::surface())))
             .track_focus(&self.close_focus)
             .aria_label("关闭确认卡")
-            .child(icons::icon(icons::CLOSE, 16.0, theme::TEXT_MUTED))
+            .child(icons::icon(icons::CLOSE, 16.0, theme::text_muted()))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, window, cx| {
                 window.focus(&this.close_focus, cx);
                 this.close(cx);
@@ -237,7 +237,7 @@ impl Render for ReviewView {
                         div()
                             .text_size(px(18.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT))
+                            .text_color(rgb(theme::text()))
                             .child(format!(
                                 "这 {} 分钟要计入任务吗？",
                                 (interval / 60_000).max(1)
@@ -246,7 +246,7 @@ impl Render for ReviewView {
                     .child(
                         div()
                             .text_size(px(13.0))
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::text_muted()))
                             .child(format!(
                                 "{parent_title} · {}",
                                 format_local_range(info.away_start_ms, returned)
@@ -258,7 +258,7 @@ impl Render for ReviewView {
         let note = div()
             .text_size(px(13.0))
             .line_height(px(19.0))
-            .text_color(rgb(theme::TEXT_MUTED))
+            .text_color(rgb(theme::text_muted()))
             .child("计时已暂停。返回后等待确认的时间不计入工时。");
 
         let mut children: Vec<gpui::AnyElement> = Vec::new();
@@ -272,9 +272,9 @@ impl Render for ReviewView {
                     .px(px(10.0))
                     .py(px(8.0))
                     .rounded(px(8.0))
-                    .bg(rgb(theme::INPUT_BG))
+                    .bg(rgb(theme::input_bg()))
                     .border_1()
-                    .border_color(rgb(theme::WARN))
+                    .border_color(rgb(theme::warn()))
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
@@ -282,13 +282,13 @@ impl Render for ReviewView {
                         div()
                             .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(theme::WARN))
+                            .text_color(rgb(theme::warn()))
                             .child("请先处理这段时间"),
                     )
                     .child(
                         div()
                             .text_size(px(12.0))
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::text_muted()))
                             .child(intent.label()),
                     )
                     .into_any_element(),
@@ -306,7 +306,7 @@ impl Render for ReviewView {
                     div()
                         .flex_none()
                         .text_size(px(12.0))
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child("核对结束时间"),
                 );
             if let Some(input) = input {
@@ -318,9 +318,9 @@ impl Render for ReviewView {
                         .flex()
                         .items_center()
                         .rounded(px(7.0))
-                        .bg(rgb(theme::INPUT_BG))
+                        .bg(rgb(theme::input_bg()))
                         .border_1()
-                        .border_color(rgb(theme::BORDER))
+                        .border_color(rgb(theme::border()))
                         .child(input),
                 );
             }
@@ -333,11 +333,11 @@ impl Render for ReviewView {
                     .items_center()
                     .justify_center()
                     .rounded(px(7.0))
-                    .bg(rgb(theme::SURFACE))
-                    .hover(|style| style.bg(rgb(theme::SURFACE_HOVER)))
+                    .bg(rgb(theme::surface()))
+                    .hover(|style| style.bg(rgb(theme::surface_hover())))
                     .cursor_pointer()
                     .text_size(px(12.0))
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::text()))
                     .track_focus(&self.manual_focus)
                     .child("确认时间范围")
                     .on_mouse_down(
@@ -354,7 +354,7 @@ impl Render for ReviewView {
                     div()
                         .mt(px(4.0))
                         .text_size(px(11.0))
-                        .text_color(rgb(theme::DANGER))
+                        .text_color(rgb(theme::danger()))
                         .child(error.clone())
                         .into_any_element(),
                 );
@@ -402,7 +402,7 @@ impl Render for ReviewView {
                 .child(
                     div()
                         .text_size(px(11.0))
-                        .text_color(rgb(theme::TEXT_DIM))
+                        .text_color(rgb(theme::text_dim()))
                         .child(format!(
                             "计入任务：本轮累计将变为 {} 分钟",
                             (include_total / 60_000).max(1)
@@ -411,7 +411,7 @@ impl Render for ReviewView {
                 .child(
                     div()
                         .text_size(px(11.0))
-                        .text_color(rgb(theme::TEXT_DIM))
+                        .text_color(rgb(theme::text_dim()))
                         .child(format!(
                             "记为休息：保留 {} 分钟，不向 Vikunja 写入休息记录",
                             (rest_total / 60_000).max(1)
@@ -425,7 +425,7 @@ impl Render for ReviewView {
                 .mt(px(12.0))
                 .h(px(1.0))
                 .w_full()
-                .bg(rgb(theme::BORDER))
+                .bg(rgb(theme::border()))
                 .into_any_element(),
         );
 
@@ -457,17 +457,17 @@ impl Render for ReviewView {
                     .rounded(px(4.0))
                     .border_1()
                     .border_color(rgb(if continue_after {
-                        theme::ACCENT
+                        theme::accent()
                     } else {
-                        theme::BORDER
+                        theme::border()
                     }))
                     .bg(rgb(if continue_after {
-                        theme::ACCENT
+                        theme::accent()
                     } else {
-                        theme::INPUT_BG
+                        theme::input_bg()
                     }))
                     .children(continue_after.then(|| {
-                        icons::icon(icons::CHECK, 12.0, theme::ON_ACCENT)
+                        icons::icon(icons::CHECK, 12.0, theme::on_accent())
                     })),
             )
             .child(
@@ -477,13 +477,13 @@ impl Render for ReviewView {
                     .child(
                         div()
                             .text_size(px(13.0))
-                            .text_color(rgb(theme::TEXT))
+                            .text_color(rgb(theme::text()))
                             .child("处理后继续计时"),
                     )
                     .children(continue_after.then(|| {
                         div()
                             .text_size(px(11.0))
-                            .text_color(rgb(theme::TEXT_DIM))
+                            .text_color(rgb(theme::text_dim()))
                             .child("从点击时开始新片段")
                     })),
             );
@@ -494,9 +494,9 @@ impl Render for ReviewView {
             .py(px(4.0))
             .rounded(px(6.0))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(theme::SURFACE)))
+            .hover(|style| style.bg(rgb(theme::surface())))
             .text_size(px(13.0))
-            .text_color(rgb(theme::ACCENT))
+            .text_color(rgb(theme::accent()))
             .track_focus(&self.later_focus)
             .child("稍后处理")
             .on_mouse_down(
@@ -529,10 +529,10 @@ impl Render for ReviewView {
             .flex()
             .flex_col()
             .p(px(PAD))
-            .bg(rgb(theme::BAR_BG))
+            .bg(rgb(theme::bar_bg()))
             .font_family(theme::FONT_UI)
             .text_size(px(13.0))
-            .text_color(rgb(theme::TEXT))
+            .text_color(rgb(theme::text()))
             .key_context("Review")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
@@ -557,18 +557,18 @@ impl ReviewView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let bg = if disabled {
-            theme::SURFACE
+            theme::surface()
         } else if primary {
-            theme::ACCENT
+            theme::accent()
         } else {
-            theme::SURFACE
+            theme::surface()
         };
         let fg = if disabled {
-            theme::TEXT_DIM
+            theme::text_dim()
         } else if primary {
-            theme::ON_ACCENT
+            theme::on_accent()
         } else {
-            theme::TEXT
+            theme::text()
         };
         div()
             .id(id)
@@ -588,9 +588,9 @@ impl ReviewView {
             .hover(move |style| {
                 if !disabled {
                     style.bg(rgb(if primary {
-                        theme::ACCENT_HOVER
+                        theme::accent_hover()
                     } else {
-                        theme::SURFACE_HOVER
+                        theme::surface_hover()
                     }))
                 } else {
                     style

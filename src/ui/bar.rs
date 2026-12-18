@@ -162,7 +162,13 @@ impl BarView {
         } else if ctrl && !alt && !platform_mod && key == "," {
             let _ = state.update(cx, |s, cx| s.open_settings(cx));
         } else if shift && !ctrl && !alt && key == "f10" {
-            let _ = state.update(cx, |s, cx| s.open_bar_menu(16.0, BAR_HEIGHT - 6.0, cx));
+            let _ = state.update(cx, |s, cx| {
+                let height = s
+                    .bar_bounds
+                    .map(|(_, _, _, h)| h)
+                    .unwrap_or(BAR_HEIGHT);
+                s.open_bar_menu(16.0, height - 6.0, cx);
+            });
         } else if key == "space" && !ctrl && !alt && !shift && !platform_mod {
             let _ = state.update(cx, |s, cx| s.toggle_play(cx));
         }
@@ -195,11 +201,11 @@ impl Render for BarView {
             format_hms(elapsed)
         };
         let timer_color = if running {
-            theme::ACCENT
+            theme::accent()
         } else if paused || away || review {
-            theme::WARN
+            theme::warn()
         } else {
-            theme::TEXT_MUTED
+            theme::text_muted()
         };
 
         let title: String = if !configured {
@@ -210,16 +216,16 @@ impl Render for BarView {
             "选择任务".into()
         };
         let title_color = if !configured || parent.is_none() {
-            if !configured { theme::TEXT } else { theme::TEXT_DIM }
+            if !configured { theme::text() } else { theme::text_dim() }
         } else {
-            theme::TEXT
+            theme::text()
         };
         let dot_color = if configured {
             parent
                 .as_ref()
                 .and_then(|p| p.project_color.as_deref())
                 .and_then(theme::parse_hex_color)
-                .or(Some(theme::TEXT_DIM))
+                .or(Some(theme::text_dim()))
         } else {
             None
         };
@@ -230,47 +236,47 @@ impl Render for BarView {
             SyncState::Conflict => "冲突，需要处理",
         };
         let sync_color_text = match sync_state {
-            SyncState::Clean => theme::TEXT_MUTED,
-            SyncState::Sending => theme::ACCENT,
-            SyncState::Pending => theme::WARN,
-            SyncState::Conflict => theme::DANGER,
+            SyncState::Clean => theme::text_muted(),
+            SyncState::Sending => theme::accent(),
+            SyncState::Pending => theme::warn(),
+            SyncState::Conflict => theme::danger(),
         };
 
         let mut tooltip_lines: Vec<(String, u32)> = Vec::new();
         if let Some(parent) = &parent {
-            tooltip_lines.push((format!("项目：{}", parent.full_project_path()), theme::TEXT));
+            tooltip_lines.push((format!("项目：{}", parent.full_project_path()), theme::text()));
             tooltip_lines.push((
                 format!("任务：{}  {}", parent.title, parent.display_id()),
-                theme::TEXT,
+                theme::text(),
             ));
         } else if configured {
-            tooltip_lines.push(("尚未选择任务 · 点击此处或按 Ctrl+K 选择".into(), theme::TEXT_MUTED));
+            tooltip_lines.push(("尚未选择任务 · 点击此处或按 Ctrl+K 选择".into(), theme::text_muted()));
         } else {
-            tooltip_lines.push(("尚未连接 Vikunja · 点击此处打开设置".into(), theme::TEXT_MUTED));
+            tooltip_lines.push(("尚未连接 Vikunja · 点击此处打开设置".into(), theme::text_muted()));
         }
         if let Some(info) = &review_info {
             let end = info.returned_at_ms.unwrap_or(info.away_start_ms);
             let minutes = ((end.saturating_sub(info.away_start_ms)).max(0) as u64 / 60_000).max(1);
             if review {
-                tooltip_lines.push((format!("待确认 · {minutes} 分钟"), theme::WARN));
+                tooltip_lines.push((format!("待确认 · {minutes} 分钟"), theme::warn()));
             } else {
-                tooltip_lines.push(("检测到空闲，计时已暂停".into(), theme::WARN));
+                tooltip_lines.push(("检测到空闲，计时已暂停".into(), theme::warn()));
             }
-            tooltip_lines.push(("等待确认，Vikunja 尚未结算".into(), theme::TEXT_MUTED));
+            tooltip_lines.push(("等待确认，Vikunja 尚未结算".into(), theme::text_muted()));
         }
         tooltip_lines.push((
             "本轮累计：本轮已结束片段之和 + 当前片段经过时间；暂停后再继续会新建一条子任务，累计不中断。"
                 .into(),
-            theme::TEXT_MUTED,
+            theme::text_muted(),
         ));
         tooltip_lines.push((format!("同步：{sync_label}"), sync_color_text));
         if let Some(message) = &sync_message {
             let short: String = message.chars().take(140).collect();
-            tooltip_lines.push((format!("　{short}"), theme::TEXT_MUTED));
+            tooltip_lines.push((format!("　{short}"), theme::text_muted()));
         }
         if let Some(note) = &notice {
             let short: String = note.chars().take(160).collect();
-            tooltip_lines.push((format!("提示：{short}"), theme::WARN));
+            tooltip_lines.push((format!("提示：{short}"), theme::warn()));
         }
 
         let state_entity = self.state.clone();
@@ -286,11 +292,16 @@ impl Render for BarView {
             .justify_center()
             .rounded(px(8.0))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(theme::SURFACE)))
-            .aria_label("任务选择器")
-            .child(icons::icon(icons::MENU, 20.0, theme::TEXT))
-            .on_mouse_down(MouseButton::Left, move |_, _window, cx| {
-                let _ = menu_state.update(cx, |s, cx| s.toggle_picker(cx));
+            .hover(|style| style.bg(rgb(theme::surface())))
+            .aria_label("菜单")
+            .child(icons::icon(icons::MENU, 20.0, theme::text()))
+            .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _window, cx| {
+                let x = event.position.x.as_f32();
+                let y = event.position.y.as_f32();
+                let _ = menu_state.update(cx, |s, cx| {
+                    s.hide_tooltip(cx);
+                    s.open_bar_menu(x, y, cx);
+                });
             });
 
         // ---- Mini: project dot + task name ---------------------------------
@@ -349,8 +360,8 @@ impl Render for BarView {
         if mode == WidgetMode::Compact {
             let full = parent.as_ref().map(|p| p.title.clone()).unwrap_or_default();
             let time_tip = vec![
-                (full, theme::TEXT),
-                (format!("本轮累计：{}", format_hms(elapsed)), theme::TEXT_MUTED),
+                (full, theme::text()),
+                (format!("本轮累计：{}", format_hms(elapsed)), theme::text_muted()),
             ];
             time_el = time_el.on_hover(tooltip_hover(state_entity.clone(), cx, time_tip));
         }
@@ -365,6 +376,9 @@ impl Render for BarView {
                 MouseButton::Left,
                 move |_, _window, cx| {
                     let _ = drag_state.update(cx, |s, cx| {
+                        if s.picker_open {
+                            s.close_picker(cx);
+                        }
                         if s.timer.is_review() {
                             s.show_review_card(false, cx);
                         }
@@ -395,16 +409,21 @@ impl Render for BarView {
                 .justify_center()
                 .rounded(px(8.0))
                 .cursor_pointer()
-                .hover(|style| style.bg(rgb(theme::SURFACE)))
+                .hover(|style| style.bg(rgb(theme::surface())))
                 .aria_label("处理空闲时间")
                 .on_hover(tooltip_hover(
                     state_entity.clone(),
                     cx,
-                    vec![(clock_text.to_string(), theme::WARN)],
+                    vec![(clock_text.to_string(), theme::warn())],
                 ))
-                .child(icons::icon(icons::CLOCK, 20.0, theme::WARN))
+                .child(icons::icon(icons::CLOCK, 20.0, theme::warn()))
                 .on_mouse_down(MouseButton::Left, move |_, _window, cx| {
-                    let _ = main_state.update(cx, |s, cx| s.show_review_card(false, cx));
+                    let _ = main_state.update(cx, |s, cx| {
+                        if s.picker_open {
+                            s.close_picker(cx);
+                        }
+                        s.show_review_card(false, cx);
+                    });
                 })
         } else {
             div()
@@ -416,7 +435,7 @@ impl Render for BarView {
                 .justify_center()
                 .rounded(px(8.0))
                 .cursor_pointer()
-                .hover(|style| style.bg(rgb(theme::SURFACE)))
+                .hover(|style| style.bg(rgb(theme::surface())))
                 .aria_label(if running {
                     "暂停"
                 } else if paused {
@@ -428,11 +447,11 @@ impl Render for BarView {
                     if running { icons::PAUSE } else { icons::PLAY },
                     20.0,
                     if running {
-                        theme::ACCENT
+                        theme::accent()
                     } else if paused {
-                        theme::WARN
+                        theme::warn()
                     } else {
-                        theme::TEXT
+                        theme::text()
                     },
                 ))
                 .on_mouse_down(MouseButton::Left, move |_, _window, cx| {
@@ -456,12 +475,12 @@ impl Render for BarView {
             .justify_center()
             .rounded(px(8.0))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(theme::SURFACE)))
+            .hover(|style| style.bg(rgb(theme::surface())))
             .aria_label(mode_label)
             .on_hover(tooltip_hover(
                 state_entity.clone(),
                 cx,
-                vec![(mode_label.to_string(), theme::TEXT)],
+                vec![(mode_label.to_string(), theme::text())],
             ))
             .child(icons::icon(
                 if mode == WidgetMode::Mini {
@@ -470,7 +489,7 @@ impl Render for BarView {
                     icons::MAXIMIZE_2
                 },
                 18.0,
-                theme::TEXT,
+                theme::text(),
             ))
             .on_mouse_down(MouseButton::Left, move |_, _window, cx| {
                 let _ = mode_state.update(cx, |s, cx| s.toggle_widget_mode(cx));
@@ -484,10 +503,10 @@ impl Render for BarView {
             .items_center()
             .gap(px(6.0))
             .px(px(if mode == WidgetMode::Compact { 8.0 } else { 12.0 }))
-            .bg(rgb(theme::BAR_BG))
+            .bg(rgb(theme::bar_bg()))
             .font_family(theme::FONT_UI)
             .text_size(px(15.0))
-            .text_color(rgb(theme::TEXT))
+            .text_color(rgb(theme::text()))
             .key_context("Bar")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))

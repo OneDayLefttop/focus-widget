@@ -102,7 +102,7 @@ pub fn build_model(state: &AppState, query: &str) -> PickerModel {
         let (final_meta, right_color) = if show_elapsed && (running || paused) {
             (
                 elapsed_text.clone(),
-                Some(if running { theme::ACCENT } else { theme::WARN }),
+                Some(if running { theme::accent() } else { theme::warn() }),
             )
         } else {
             (meta, None)
@@ -146,7 +146,7 @@ pub fn build_model(state: &AppState, query: &str) -> PickerModel {
                             format!("{path}  {id_text}")
                         };
                         let right_color = if show_time && (running || paused) {
-                            Some(if running { theme::ACCENT } else { theme::WARN })
+                            Some(if running { theme::accent() } else { theme::warn() })
                         } else {
                             None
                         };
@@ -484,21 +484,21 @@ impl Render for PickerView {
             .gap(px(8.0))
             .px(px(10.0))
             .rounded(px(9.0))
-            .bg(rgb(theme::INPUT_BG))
+            .bg(rgb(theme::input_bg()))
             .border_1()
-            .border_color(rgb(theme::ACCENT))
+            .border_color(rgb(theme::accent()))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, window, cx| {
                 let fh = this.input.read(cx).focus_handle();
                 window.focus(&fh, cx);
             }))
-            .child(icons::icon(icons::SEARCH, 18.0, theme::TEXT_MUTED))
+            .child(icons::icon(icons::SEARCH, 18.0, theme::text_muted()))
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.0))
                     .text_size(px(14.0))
                     .line_height(px(20.0))
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::text()))
                     .child(self.input.clone()),
             )
             .child(
@@ -508,9 +508,9 @@ impl Render for PickerView {
                     .py(px(2.0))
                     .rounded(px(4.0))
                     .border_1()
-                    .border_color(rgb(theme::BORDER))
+                    .border_color(rgb(theme::border()))
                     .text_size(px(11.0))
-                    .text_color(rgb(theme::TEXT_DIM))
+                    .text_color(rgb(theme::text_dim()))
                     .child("Esc"),
             );
 
@@ -524,7 +524,7 @@ impl Render for PickerView {
                     .flex()
                     .items_center()
                     .text_size(px(12.0))
-                    .text_color(rgb(theme::TEXT_DIM))
+                    .text_color(rgb(theme::text_dim()))
                     .child(section.label.clone())
                     .into_any_element(),
             );
@@ -553,9 +553,9 @@ impl Render for PickerView {
                         this.apply_selected(cx);
                     }));
                 if is_current {
-                    row_el = row_el.bg(rgb(theme::SELECTED_ROW));
+                    row_el = row_el.bg(rgb(theme::selected_row()));
                 } else if selected {
-                    row_el = row_el.bg(rgb(theme::HOVER_ROW));
+                    row_el = row_el.bg(rgb(theme::hover_row()));
                 }
                 row_el = row_el
                     .child(
@@ -563,7 +563,7 @@ impl Render for PickerView {
                             .size(px(8.0))
                             .flex_none()
                             .rounded(px(4.0))
-                            .bg(rgb(row.color.unwrap_or(theme::TEXT_DIM))),
+                            .bg(rgb(row.color.unwrap_or(theme::text_dim()))),
                     )
                     .child(
                         div()
@@ -571,7 +571,7 @@ impl Render for PickerView {
                             .min_w(px(0.0))
                             .truncate()
                             .text_size(px(14.0))
-                            .text_color(rgb(if is_current { theme::ACCENT } else { theme::TEXT }))
+                            .text_color(rgb(if is_current { theme::accent() } else { theme::text() }))
                             .child(row.title.clone()),
                     );
                 if row.hint_switch {
@@ -579,7 +579,7 @@ impl Render for PickerView {
                         div()
                             .flex_none()
                             .text_size(px(11.0))
-                            .text_color(rgb(theme::ACCENT))
+                            .text_color(rgb(theme::accent()))
                             .child("切换并开始"),
                     );
                 }
@@ -590,9 +590,9 @@ impl Render for PickerView {
                         .truncate()
                         .text_size(px(12.0))
                         .text_color(rgb(row.right_color.unwrap_or(if selected {
-                            theme::TEXT_MUTED
+                            theme::text_muted()
                         } else {
-                            theme::TEXT_DIM
+                            theme::text_dim()
                         })))
                         .child(row.meta.clone()),
                 );
@@ -607,7 +607,7 @@ impl Render for PickerView {
                     .flex()
                     .items_center()
                     .text_size(px(13.0))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child(empty_text.clone())
                     .into_any_element(),
             );
@@ -621,8 +621,8 @@ impl Render for PickerView {
                     .items_center()
                     .gap(px(6.0))
                     .text_size(px(11.0))
-                    .text_color(rgb(theme::TEXT_DIM))
-                    .child(icons::icon(icons::SYNC, 12.0, theme::TEXT_DIM))
+                    .text_color(rgb(theme::text_dim()))
+                    .child(icons::icon(icons::SYNC, 12.0, theme::text_dim()))
                     .child("正在后台更新任务列表…")
                     .into_any_element(),
             );
@@ -636,10 +636,10 @@ impl Render for PickerView {
             .px(px(10.0))
             .pt(px(PAD_TOP))
             .pb(px(PAD_BOTTOM))
-            .bg(rgb(theme::BAR_BG))
+            .bg(rgb(theme::bar_bg()))
             .font_family(theme::FONT_UI)
             .text_size(px(14.0))
-            .text_color(rgb(theme::TEXT))
+            .text_color(rgb(theme::text()))
             .key_context("Picker")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))

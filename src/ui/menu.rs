@@ -164,23 +164,23 @@ impl Render for MenuView {
                         .px(px(12.0))
                         .flex()
                         .items_center()
-                        .child(div().w_full().h(px(1.0)).bg(rgb(theme::BORDER)))
+                        .child(div().w_full().h(px(1.0)).bg(rgb(theme::border())))
                         .into_any_element(),
                 );
             }
 
             let label_color = if disabled {
-                theme::TEXT_DIM
+                theme::text_dim()
             } else if danger {
-                theme::DANGER
+                theme::danger()
             } else {
-                theme::TEXT
+                theme::text()
             };
 
             let left_icon: gpui::AnyElement = if checked {
-                icons::icon(icons::CHECK, 16.0, theme::ACCENT).into_any_element()
+                icons::icon(icons::CHECK, 16.0, theme::accent()).into_any_element()
             } else if let Some(icon_data) = icon {
-                icons::icon(icon_data, 16.0, if disabled { theme::TEXT_DIM } else { theme::TEXT })
+                icons::icon(icon_data, 16.0, if disabled { theme::text_dim() } else { theme::text() })
                     .into_any_element()
             } else {
                 div().size(px(16.0)).into_any_element()
@@ -198,7 +198,7 @@ impl Render for MenuView {
                 .text_size(px(14.0))
                 .text_color(rgb(label_color));
             if selected {
-                row = row.bg(rgb(theme::HOVER_ROW));
+                row = row.bg(rgb(theme::hover_row()));
             }
             if !disabled {
                 row = row.cursor_pointer();
@@ -224,7 +224,7 @@ impl Render for MenuView {
                     div()
                         .flex_none()
                         .text_size(px(12.0))
-                        .text_color(rgb(theme::TEXT_DIM))
+                        .text_color(rgb(theme::text_dim()))
                         .child(shortcut),
                 );
             }
@@ -236,7 +236,7 @@ impl Render for MenuView {
             .flex()
             .flex_col()
             .py(px(PADDING_Y))
-            .bg(rgb(theme::BAR_BG))
+            .bg(rgb(theme::bar_bg()))
             .font_family(theme::FONT_UI)
             .key_context("Menu")
             .track_focus(&self.focus_handle)

@@ -167,13 +167,13 @@ impl DialogView {
     ) -> gpui::AnyElement {
         let state = self.state.clone();
         let (bg, fg) = if disabled {
-            (theme::SURFACE, theme::TEXT_DIM)
+            (theme::surface(), theme::text_dim())
         } else if danger {
-            (theme::DANGER, theme::ON_ACCENT)
+            (theme::danger(), theme::on_accent())
         } else if primary {
-            (theme::ACCENT, theme::ON_ACCENT)
+            (theme::accent(), theme::on_accent())
         } else {
-            (theme::SURFACE, theme::TEXT)
+            (theme::surface(), theme::text())
         };
         let mut el = div()
             .id(id)
@@ -190,9 +190,9 @@ impl DialogView {
             .child(label.into());
         if !disabled {
             let hover = if primary && !danger {
-                theme::ACCENT_HOVER
+                theme::accent_hover()
             } else {
-                theme::SURFACE_HOVER
+                theme::surface_hover()
             };
             el = el
                 .cursor_pointer()
@@ -263,10 +263,10 @@ impl Render for DialogView {
             .flex()
             .flex_col()
             .p(px(PAD))
-            .bg(rgb(theme::BAR_BG))
+            .bg(rgb(theme::bar_bg()))
             .font_family(theme::FONT_UI)
             .text_size(px(13.0))
-            .text_color(rgb(theme::TEXT))
+            .text_color(rgb(theme::text()))
             .key_context("Dialog")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
@@ -300,7 +300,7 @@ impl DialogView {
             div()
                 .text_size(px(16.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(theme::TEXT))
+                .text_color(rgb(theme::text()))
                 .child("退出 Focus Widget")
                 .into_any_element(),
         );
@@ -310,7 +310,7 @@ impl DialogView {
                     .mt(px(10.0))
                     .text_size(px(13.0))
                     .line_height(px(19.0))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child("还有一段离开时间等待确认。可以保存待确认记录并退出，重启后继续处理。")
                     .into_any_element(),
             );
@@ -320,9 +320,9 @@ impl DialogView {
                     .px(px(10.0))
                     .py(px(8.0))
                     .rounded(px(8.0))
-                    .bg(rgb(theme::INPUT_BG))
+                    .bg(rgb(theme::input_bg()))
                     .text_size(px(12.0))
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::text()))
                     .child(format!(
                         "{} · 已计时 {}",
                         timer_title.unwrap_or_else(|| "当前任务".into()),
@@ -365,7 +365,7 @@ impl DialogView {
                 .mt(px(10.0))
                 .text_size(px(13.0))
                 .line_height(px(19.0))
-                .text_color(rgb(theme::TEXT_MUTED))
+                .text_color(rgb(theme::text_muted()))
                 .child("本轮计时仍在进行中。退出前请选择如何处理这一轮计时。")
                 .into_any_element(),
         );
@@ -376,9 +376,9 @@ impl DialogView {
                     .px(px(10.0))
                     .py(px(8.0))
                     .rounded(px(8.0))
-                    .bg(rgb(theme::INPUT_BG))
+                    .bg(rgb(theme::input_bg()))
                     .text_size(px(12.0))
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::text()))
                     .child(format!(
                         "{} · 已计时 {}",
                         timer_title.unwrap_or_else(|| "当前任务".into()),
@@ -430,7 +430,7 @@ impl DialogView {
                 div()
                     .mt(px(8.0))
                     .text_size(px(11.0))
-                    .text_color(rgb(theme::TEXT_DIM))
+                    .text_color(rgb(theme::text_dim()))
                     .child("保持计时退出要求远程记录已建立（子任务与关联均已同步）。")
                     .into_any_element(),
             );
@@ -440,7 +440,7 @@ impl DialogView {
                     .mt(px(8.0))
                     .text_size(px(11.0))
                     .line_height(px(16.0))
-                    .text_color(rgb(theme::TEXT_DIM))
+                    .text_color(rgb(theme::text_dim()))
                     .child("保持计时并退出后，重新打开应用会从起点补算经过时间；退出期间无法检测空闲，离开时间不会被记录。")
                     .into_any_element(),
             );
@@ -485,7 +485,7 @@ impl DialogView {
             div()
                 .text_size(px(16.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(theme::TEXT))
+                .text_color(rgb(theme::text()))
                 .child("发现未结束的计时记录")
                 .into_any_element(),
         );
@@ -494,7 +494,7 @@ impl DialogView {
                 .mt(px(6.0))
                 .text_size(px(12.0))
                 .line_height(px(18.0))
-                .text_color(rgb(theme::TEXT_MUTED))
+                .text_color(rgb(theme::text_muted()))
                 .child(
                     "请选择一条记录保留，并为其他记录确认结束时间。未结束记录可能来自其他设备或上次同步中断。",
                 )
@@ -559,7 +559,7 @@ impl DialogView {
                 div()
                     .mt(px(6.0))
                     .text_size(px(11.0))
-                    .text_color(rgb(theme::WARN))
+                    .text_color(rgb(theme::warn()))
                     .child("本机当前记录尚未在 Vikunja 中建立子任务，不能选择结束它；请保留本机记录。")
                     .into_any_element(),
             );
@@ -569,7 +569,7 @@ impl DialogView {
                 div()
                     .mt(px(6.0))
                     .text_size(px(12.0))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child("正在结束其他记录…")
                     .into_any_element(),
             );
@@ -580,7 +580,7 @@ impl DialogView {
                     .mt(px(6.0))
                     .text_size(px(12.0))
                     .line_height(px(17.0))
-                    .text_color(rgb(theme::DANGER))
+                    .text_color(rgb(theme::danger()))
                     .child(error.clone())
                     .into_any_element(),
             );
@@ -613,17 +613,17 @@ impl DialogView {
             .items_center()
             .justify_center()
             .rounded(px(8.0))
-            .bg(rgb(if busy { theme::SURFACE } else { theme::ACCENT }))
+            .bg(rgb(if busy { theme::surface() } else { theme::accent() }))
             .text_size(px(13.0))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(if busy { theme::TEXT_DIM } else { theme::ON_ACCENT }))
+            .text_color(rgb(if busy { theme::text_dim() } else { theme::on_accent() }))
             .child(if busy { "正在提交…" } else { "确认并结束其他记录" });
         let confirm = if busy {
             confirm
         } else {
             confirm
                 .cursor_pointer()
-                .hover(|style| style.bg(rgb(theme::ACCENT_HOVER)))
+                .hover(|style| style.bg(rgb(theme::accent_hover())))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |_this, _: &MouseDownEvent, _window, cx| {
@@ -671,11 +671,11 @@ impl DialogView {
             .mb(px(8.0))
             .rounded(px(10.0))
             .border_1()
-            .border_color(rgb(if kept { theme::ACCENT } else { theme::BORDER }))
+            .border_color(rgb(if kept { theme::accent() } else { theme::border() }))
             .bg(rgb(if kept {
-                theme::SELECTED_ROW
+                theme::selected_row()
             } else {
-                theme::INPUT_BG
+                theme::input_bg()
             }));
         row = row.child(
             div()
@@ -689,14 +689,14 @@ impl DialogView {
                         .truncate()
                         .text_size(px(14.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(theme::TEXT))
+                        .text_color(rgb(theme::text()))
                         .child(title),
                 )
                 .child(
                     div()
                         .truncate()
                         .text_size(px(11.0))
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child(meta),
                 ),
         );
@@ -712,17 +712,17 @@ impl DialogView {
             .items_center()
             .rounded(px(6.0))
             .border_1()
-            .border_color(rgb(if kept { theme::ACCENT } else { theme::BORDER }))
+            .border_color(rgb(if kept { theme::accent() } else { theme::border() }))
             .bg(rgb(if kept {
-                theme::ACCENT
+                theme::accent()
             } else {
-                theme::SURFACE
+                theme::surface()
             }))
             .text_size(px(12.0))
             .text_color(rgb(if kept {
-                theme::ON_ACCENT
+                theme::on_accent()
             } else {
-                theme::TEXT
+                theme::text()
             }))
             .child(if kept { "保留中" } else { "保留此项" });
         let keep_btn = if busy {
@@ -749,7 +749,7 @@ impl DialogView {
                 .child(
                     div()
                         .text_size(px(11.0))
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child("结束时间"),
                 );
             if let Some(input) = self.end_inputs.get(key).cloned() {
@@ -761,11 +761,11 @@ impl DialogView {
                         .flex()
                         .items_center()
                         .rounded(px(6.0))
-                        .bg(rgb(theme::INPUT_BG))
+                        .bg(rgb(theme::input_bg()))
                         .border_1()
-                        .border_color(rgb(theme::BORDER))
+                        .border_color(rgb(theme::border()))
                         .text_size(px(12.0))
-                        .text_color(rgb(theme::TEXT))
+                        .text_color(rgb(theme::text()))
                         .child(input),
                 );
             }
@@ -775,7 +775,7 @@ impl DialogView {
                 div()
                     .flex_none()
                     .text_size(px(11.0))
-                    .text_color(rgb(theme::ACCENT))
+                    .text_color(rgb(theme::accent()))
                     .child("保留后不结束此记录"),
             );
         }
@@ -803,7 +803,7 @@ impl DialogView {
             div()
                 .text_size(px(16.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(theme::TEXT))
+                .text_color(rgb(theme::text()))
                 .child(title)
                 .into_any_element(),
         );
@@ -811,7 +811,7 @@ impl DialogView {
             div()
                 .mt(px(6.0))
                 .text_size(px(11.0))
-                .text_color(rgb(theme::TEXT_DIM))
+                .text_color(rgb(theme::text_dim()))
                 .child(string_id)
                 .into_any_element(),
         );
@@ -820,7 +820,7 @@ impl DialogView {
                 .mt(px(10.0))
                 .text_size(px(13.0))
                 .line_height(px(19.0))
-                .text_color(rgb(theme::TEXT_MUTED))
+                .text_color(rgb(theme::text_muted()))
                 .child(body)
                 .into_any_element(),
         );
@@ -831,12 +831,12 @@ impl DialogView {
                     .px(px(10.0))
                     .py(px(8.0))
                     .rounded(px(8.0))
-                    .bg(rgb(theme::INPUT_BG))
+                    .bg(rgb(theme::input_bg()))
                     .border_1()
-                    .border_color(rgb(theme::BORDER))
+                    .border_color(rgb(theme::border()))
                     .text_size(px(12.0))
                     .line_height(px(17.0))
-                    .text_color(rgb(theme::WARN))
+                    .text_color(rgb(theme::warn()))
                     .child(error.clone())
                     .into_any_element(),
             );
@@ -862,7 +862,7 @@ impl DialogView {
                 .mt(px(10.0))
                 .text_size(px(12.0))
                 .line_height(px(17.0))
-                .text_color(rgb(theme::TEXT_DIM))
+                .text_color(rgb(theme::text_dim()))
                 .child(hint)
                 .into_any_element(),
         );
@@ -956,7 +956,7 @@ impl DialogView {
             div()
                 .text_size(px(16.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(theme::TEXT))
+                .text_color(rgb(theme::text()))
                 .child(message.title.clone())
                 .into_any_element(),
         );
@@ -967,7 +967,7 @@ impl DialogView {
                 .min_h(px(0.0))
                 .text_size(px(13.0))
                 .line_height(px(20.0))
-                .text_color(rgb(theme::TEXT_MUTED))
+                .text_color(rgb(theme::text_muted()))
                 .child(message.body.clone())
                 .into_any_element(),
         );
@@ -982,12 +982,12 @@ impl DialogView {
             .items_center()
             .justify_center()
             .rounded(px(8.0))
-            .bg(rgb(theme::ACCENT))
-            .hover(|style| style.bg(rgb(theme::ACCENT_HOVER)))
+            .bg(rgb(theme::accent()))
+            .hover(|style| style.bg(rgb(theme::accent_hover())))
             .cursor_pointer()
             .text_size(px(13.0))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(theme::ON_ACCENT))
+            .text_color(rgb(theme::on_accent()))
             .child(primary_label)
             .on_mouse_down(
                 MouseButton::Left,
@@ -1035,7 +1035,7 @@ fn short_uuid(id: Uuid) -> String {
 
 #[allow(dead_code)]
 fn _keep_icons_used() -> gpui::Svg {
-    icons::icon(icons::CHECK, 12.0, theme::ACCENT)
+    icons::icon(icons::CHECK, 12.0, theme::accent())
 }
 
 #[allow(dead_code)]

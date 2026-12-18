@@ -356,6 +356,41 @@ pub fn cursor_in_client(raw_hwnd: isize) -> bool {
     x >= 0 && y >= 0 && x < width && y < height
 }
 
+/// True when Windows is configured to use the light app theme for this user.
+/// Defaults to light when the registry value is missing.
+#[cfg(windows)]
+pub fn system_uses_light_theme() -> bool {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows::core::PCWSTR;
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let value: Vec<u16> = "AppsUseLightTheme"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut data: u32 = 1;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(value.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut data as *mut u32 as *mut core::ffi::c_void),
+            Some(&mut size),
+        )
+    };
+    if status == ERROR_SUCCESS {
+        data != 0
+    } else {
+        true
+    }
+}
+
 /// Raw HWND of the current foreground window, or None when unavailable.
 #[cfg(windows)]
 pub fn foreground_window() -> Option<isize> {
@@ -577,6 +612,10 @@ pub fn show_window_no_activate(_raw_hwnd: isize, _show: bool) {}
 #[cfg(not(windows))]
 pub fn cursor_in_client(_raw_hwnd: isize) -> bool {
     false
+}
+#[cfg(not(windows))]
+pub fn system_uses_light_theme() -> bool {
+    true
 }
 #[cfg(not(windows))]
 pub fn foreground_window() -> Option<isize> {

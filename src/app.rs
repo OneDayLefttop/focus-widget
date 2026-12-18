@@ -23,7 +23,7 @@ use crate::platform::windows::idle::{IdleSample, sample_idle};
 use crate::platform::windows::session::{SessionEvent, SessionMonitor};
 use crate::secret::SecretString;
 use crate::storage::config::{
-    AppConfig, IdlePrefs, WidgetMode, default_config_path, default_data_dir,
+    AppConfig, IdlePrefs, ThemeMode, WidgetMode, default_config_path, default_data_dir,
 };
 use crate::storage::journal::{Journal, ReviewRecord, SegmentRecord};
 use crate::sync::worker::{
@@ -38,6 +38,7 @@ use crate::ui::menu::{MenuAction, MenuView};
 use crate::ui::picker::PickerView;
 use crate::ui::settings::{SettingsDraft, SettingsView};
 use crate::ui::text_input::TextInput;
+use crate::ui::theme;
 use crate::ui::tooltip::{TooltipView, fallback_tooltip_size, tooltip_size};
 
 /// Dimensions are multiples of 4 logical pixels so that common Windows DPI
@@ -50,7 +51,7 @@ pub const COMPACT_WIDTH: f32 = 148.0;
 pub const COMPACT_HEIGHT: f32 = 40.0;
 pub const PICKER_WIDTH: f32 = 410.0;
 pub const SETTINGS_WIDTH: f32 = 440.0;
-pub const SETTINGS_HEIGHT: f32 = 620.0;
+pub const SETTINGS_HEIGHT: f32 = 680.0;
 pub const REVIEW_WIDTH: f32 = 410.0;
 
 pub fn bar_size(mode: WidgetMode) -> (f32, f32) {
@@ -317,6 +318,7 @@ pub struct AppState {
     pub sync: SyncInfo,
     pub catalog: Catalog,
     pub picker_open: bool,
+    pub picker_focus_grace: u8,
     pub windows: Windows,
     pub next_request_id: u64,
     pub connection_results: HashMap<u64, ConnectionReport>,
@@ -383,6 +385,7 @@ impl AppState {
     pub fn new(cx: &mut Context<Self>, env: AppEnv) -> Self {
         let me = cx.entity().downgrade();
         let (config, config_warning) = AppConfig::load_lenient(&env.config_path);
+        theme::apply_mode(config.appearance.theme);
         let mut notice = config_warning.map(|w| format!("配置文件读取失败，已备份原文件并使用默认配置：{w}"));
         let active_instance_id = config.active_instance.clone();
         let active_instance = active_instance_id
@@ -499,6 +502,7 @@ impl AppState {
             sync: SyncInfo::default(),
             catalog,
             picker_open: false,
+            picker_focus_grace: 0,
             windows: Windows::default(),
             next_request_id: 1,
             connection_results: HashMap::new(),
@@ -559,6 +563,7 @@ impl AppState {
         self.open_bar(cx);
         self.start_session_monitor(cx);
         self.start_idle_sampler(cx);
+        self.start_theme_watcher(cx);
         if self.configured {
             self.activate_runtime(cx);
             self.startup_complete = true;
@@ -584,6 +589,31 @@ impl AppState {
             while let Ok(event) = rx.recv().await {
                 let alive = this
                     .update(cx, |state, cx| state.on_session_event(event, cx))
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn start_theme_watcher(&mut self, cx: &mut Context<AppState>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(2))
+                    .await;
+                let alive = this
+                    .update(cx, |state, cx| {
+                        if state.config.appearance.theme == ThemeMode::System {
+                            let light = platform::system_uses_light_theme();
+                            if light != theme::is_light() {
+                                theme::set_light(light);
+                                cx.refresh_windows();
+                            }
+                        }
+                    })
                     .is_ok();
                 if !alive {
                     break;
@@ -838,6 +868,9 @@ impl AppState {
     /// dispatched and nothing is written to Vikunja. The new position keeps
     /// the distance to the nearest horizontal and vertical screen edges.
     pub fn toggle_widget_mode(&mut self, cx: &mut Context<AppState>) {
+        if self.picker_open {
+            self.close_picker(cx);
+        }
         let Some(hwnd) = self.windows.bar_hwnd else {
             return;
         };
@@ -1073,12 +1106,15 @@ impl AppState {
         })
         .detach_and_log_err(cx);
         self.picker_open = true;
+        self.picker_focus_grace = 5;
+        self.spawn_picker_focus_monitor(cx);
         self.request_catalog_refresh(cx);
     }
 
     pub fn close_picker(&mut self, cx: &mut Context<AppState>) {
         let was_open = self.picker_open;
         self.picker_open = false;
+        self.picker_focus_grace = 0;
         self.picker_hwnd = None;
         if let Some(handle) = self.windows.picker.take() {
             cx.defer(move |cx| {
@@ -1096,6 +1132,54 @@ impl AppState {
         } else {
             self.open_picker(cx);
         }
+    }
+
+    /// Close the task picker when it loses foreground focus or another app UI
+    /// element (bar/settings/other application) is clicked. GPUI activation
+    /// observers can miss activation that completed before the observer was
+    /// installed, so check the real foreground window.
+    fn spawn_picker_focus_monitor(&mut self, cx: &mut Context<AppState>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(100))
+                    .await;
+                let keep = this
+                    .update(cx, |state, cx| {
+                        if !state.picker_open {
+                            return false;
+                        }
+                        let Some(picker_hwnd) = state.picker_hwnd else {
+                            return true;
+                        };
+                        let Some(foreground) = platform::foreground_window() else {
+                            return true;
+                        };
+                        if foreground == picker_hwnd {
+                            state.picker_focus_grace = 0;
+                            return true;
+                        }
+                        if state.menu_open_for == state.windows.picker {
+                            if let Some(menu_hwnd) = state.windows.menu_hwnd {
+                                if foreground == menu_hwnd {
+                                    return true;
+                                }
+                            }
+                        }
+                        if state.picker_focus_grace > 0 {
+                            state.picker_focus_grace -= 1;
+                            return true;
+                        }
+                        state.close_picker(cx);
+                        false
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     // -----------------------------------------------------------------
@@ -1161,6 +1245,7 @@ impl AppState {
     // -----------------------------------------------------------------
 
     pub fn open_bar_menu(&mut self, local_x: f32, local_y: f32, cx: &mut Context<AppState>) {
+        self.close_picker(cx);
         let Some(bar_handle) = self.windows.bar else { return };
         let bar_hwnd = self.windows.bar_hwnd;
         let items = self.build_bar_menu_items(cx);
@@ -1414,10 +1499,13 @@ impl AppState {
         self.menu_open_for = None;
         // Return focus to the picker or settings window that owned the menu.
         if let Some(owner) = owner {
-            let should_refocus = self.windows.picker == Some(owner) && self.picker_open
-                || self.windows.settings == Some(owner);
+            let refocus_picker = self.windows.picker == Some(owner) && self.picker_open;
+            let should_refocus = refocus_picker || self.windows.settings == Some(owner);
             if should_refocus {
                 let _ = owner.update(cx, |_, window, _| window.activate_window());
+            }
+            if refocus_picker {
+                self.picker_focus_grace = 3;
             }
         }
         cx.notify();
@@ -1477,6 +1565,12 @@ impl AppState {
         let Some(bar_hwnd) = self.windows.bar_hwnd else {
             return;
         };
+        // The pointer may have left the bar during the 300 ms delay without
+        // GPUI delivering a hover-exit event; never show in that case.
+        if !platform::cursor_in_client(bar_hwnd) {
+            self.hide_tooltip(cx);
+            return;
+        }
         let (width, height) = self
             .windows
             .bar
@@ -1489,6 +1583,8 @@ impl AppState {
             })
             .unwrap_or_else(|| fallback_tooltip_size(&lines));
         self.tooltip_visible = true;
+        let monitor_generation = self.tooltip_show_generation;
+        self.spawn_tooltip_monitor(monitor_generation, cx);
         let placement = platform::place_popup_at_local_point(
             bar_hwnd,
             local_x + 12.0,
@@ -1570,6 +1666,39 @@ impl AppState {
                 self.hide_tooltip(cx);
             }
         }
+    }
+
+    /// Dedicated 100 ms cursor watcher for a visible tooltip. The idle sampler
+    /// can be parked for up to 10 seconds, so it cannot be relied on for a
+    /// prompt close after the pointer leaves the bar.
+    fn spawn_tooltip_monitor(&mut self, generation: u64, cx: &mut Context<AppState>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(100))
+                    .await;
+                let keep = this
+                    .update(cx, |state, cx| {
+                        if !state.tooltip_visible || state.tooltip_show_generation != generation
+                        {
+                            return false;
+                        }
+                        let Some(bar_hwnd) = state.windows.bar_hwnd else {
+                            return false;
+                        };
+                        if !platform::cursor_in_client(bar_hwnd) {
+                            state.hide_tooltip(cx);
+                            return false;
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     // -----------------------------------------------------------------
@@ -2183,6 +2312,9 @@ impl AppState {
     }
 
     pub fn toggle_play(&mut self, cx: &mut Context<AppState>) {
+        if self.picker_open {
+            self.close_picker(cx);
+        }
         if self.timer.is_away_or_review() {
             self.pending_intent = Some(PendingIntent::Play);
             self.show_review_card(false, cx);
@@ -3024,6 +3156,59 @@ impl AppState {
         request_id
     }
 
+    /// True when the draft changes only local preferences (appearance, idle
+    /// detection, window behavior) and leaves the connection untouched. Such
+    /// changes must save without requiring a fresh connection test.
+    pub fn can_save_local_preferences(&self, draft: &SettingsDraft) -> bool {
+        let Some(inst) = self.active_instance() else {
+            return false;
+        };
+        if !self.configured
+            || draft.clear_saved_token
+            || !draft.token.trim().is_empty()
+            || draft.allow_loopback_http != inst.allow_loopback_http
+            || draft.scope != inst.scope
+        {
+            return false;
+        }
+        normalize_api_url(&draft.url, draft.allow_loopback_http)
+            .map(|url| url.as_str() == inst.api_url)
+            .unwrap_or(false)
+    }
+
+    pub fn save_local_preferences(
+        &mut self,
+        draft: &SettingsDraft,
+        cx: &mut Context<AppState>,
+    ) -> Result<(), String> {
+        if !self.can_save_local_preferences(draft) {
+            return Err("连接配置已变更，请先重新测试连接。".into());
+        }
+        let mut new_config = self.config.clone();
+        new_config.window.always_on_top = draft.always_on_top;
+        new_config.window.remember_position = draft.remember_position;
+        new_config.idle = IdlePrefs {
+            enabled: draft.idle_enabled,
+            threshold_minutes: draft.idle_threshold_minutes,
+            pause_on_lock: draft.pause_on_lock,
+            pause_on_sleep: draft.pause_on_sleep,
+        };
+        new_config.appearance.theme = draft.theme;
+        new_config
+            .save_atomic(&self.config_path)
+            .map_err(|err| format!("保存配置失败，旧配置保持不变：{err}"))?;
+        self.config = new_config;
+        self.apply_topmost(cx);
+        let old_light = theme::is_light();
+        let new_light = theme::apply_mode(self.config.appearance.theme);
+        if old_light != new_light {
+            cx.refresh_windows();
+        }
+        self.notice = None;
+        cx.notify();
+        Ok(())
+    }
+
     pub fn save_settings(
         &mut self,
         draft: &SettingsDraft,
@@ -3139,6 +3324,7 @@ impl AppState {
             pause_on_lock: draft.pause_on_lock,
             pause_on_sleep: draft.pause_on_sleep,
         };
+        new_config.appearance.theme = draft.theme;
 
         if let Err(err) = new_config.save_atomic(&self.config_path) {
             if new_credential_written {
@@ -3159,6 +3345,11 @@ impl AppState {
         }
 
         self.config = new_config;
+        let old_light = theme::is_light();
+        let new_light = theme::apply_mode(self.config.appearance.theme);
+        if old_light != new_light {
+            cx.refresh_windows();
+        }
         let Some(inst) = self.config.instances.get(&instance_id).cloned() else {
             return Err("保存后找不到实例配置。".into());
         };
